@@ -81,6 +81,8 @@ systemctl --user status feishu-agent.service
 journalctl --user -u feishu-agent -f
 ```
 
+> 服务跑着的时候**不要再 `npm start`**：两个进程各持一条长连接，飞书会把事件随机投给其中一个，表现就是一会儿有回复、一会儿没回复。调试时先 `systemctl --user stop feishu-agent`，完事再 `restart` 回来。
+
 ## 四、怎么用
 
 | 操作 | 效果 |
