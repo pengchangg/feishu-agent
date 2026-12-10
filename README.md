@@ -11,7 +11,7 @@
 ```
 飞书 App ──WS──> src/index.ts
                     ├── bridge.ts   消息路由 / 串行队列 / 进度回执 / 卡片交互
-                    ├── pi.ts       pi --mode rpc 子进程（崩溃自动重启）
+                    ├── pi.ts       pi --mode rpc 子进程（崩溃自动重启；重启后是新会话）
                     └── cards.ts    交互卡片 + 文本切分
                             │
                             └── pi-extension/guard.ts  危险操作确认（ctx.ui → 飞书卡片）
@@ -55,13 +55,19 @@ npm start             # 前台跑一次，确认连得上再交给 systemd
 |---|---|
 | `OWNER_OPEN_IDS` | 谁能指挥 Agent（逗号分隔）。**不填会拒绝启动**，避免把机器交给所有人 |
 | `FEISHU_GROUP_ALLOWLIST` | 允许的群 `chat_id`，留空＝任意群只要 @ 机器人就响应 |
-| `AGENT_CWD` | Agent 干活的工作目录，默认 `~/Development` |
-| `AGENT_SESSION_DIR` | RPC 会话目录，默认 `~/.local/state/feishu-agent/sessions`（重启不丢上下文） |
-| `AGENT_MODEL` | 可选，钉死模型；不填用 pi 自己的默认模型 |
+| `AGENT_CWD` | Agent 干活的工作目录，默认 `~/Development/hmelab`（记忆库）：`AGENTS.md`、`MEMORY.md`、`memory/` 和 `.agents/skills` 直接成为上下文 |
+| `AGENT_SESSION_DIR` | 会话文件落盘位置，默认 `~/.local/state/feishu-agent/sessions`（只用于翻查；重启／崩溃后开新会话，不续聊） |
+| `AGENT_MODEL` | 钉死模型，`provider/id` 写法，默认 `homelab/deepseek-flash`；不填用 pi 自己的默认模型 |
 | `GUARD_TIMEOUT_SEC` | 确认超时秒数（默认 300，超时按拒绝） |
-| `GUARD_ALLOW_ROOTS` | 允许写文件的根目录（冒号分隔，默认 `AGENT_CWD`） |
+| `GUARD_ALLOW_ROOTS` | 允许直接写、不用确认的根目录（冒号分隔，默认跟随 `AGENT_CWD`；这里默认放宽到整个 `~/Development`） |
 
 > 变量统一用 `AGENT_*` 前缀，**不要**用 `PI_*`：那是 `pi` 自己注入给子进程的名字（`PI_MODEL`、`PI_SESSION_FILE`…），撞上会导致子进程抢当前会话。桥接在 spawn 时也会主动剥掉继承来的 `PI_*`。
+
+### 默认在哪儿干活
+
+- 工作目录 = `~/Development/hmelab`，所以“我上次改了什么”“按记忆规则来”这类话它能直接接上：项目指令（`AGENTS.md`）和记忆索引（`MEMORY.md`）由 `pi` 自动加载。
+- 模型 = `homelab/deepseek-flash`（`~/.pi/agent/models.json` 里 `homelab` provider 的 `deepseek-flash`；该网关的 apiKey 是占位值，不需要真密钥）。`/status` 里能看到 `provider/id`。
+- 换模型：改 `.env` 的 `AGENT_MODEL` 后 `systemctl --user restart feishu-agent`；换目录同理改 `AGENT_CWD`。
 
 ## 三、跑成常驻服务
 
@@ -114,5 +120,6 @@ npm test                   # 23 条：guard 规则、卡片结构、Bridge 全�
 | 群里 @ 没反应 | 群 `chat_id` 不在 `FEISHU_GROUP_ALLOWLIST`，或没 @ 到机器人 |
 | 卡片按钮点了没反应 | 后台没订阅 `card.action.trigger` 回调；先用文字「允许」 |
 | 任务一直「⏳ 收到」 | `pi` 子进程挂了会自动重启，`/status` 看状态；`journalctl` 里搜 `[pi]` |
+| 崩溃后 Agent 不记得刚才聊了什么 | 正常：重启就是新会话，重发任务；只有进程不倒时才连续 |
 | `/stop` 之后下一条很慢 | 被中止那轮的工具进程（比如 `sleep`）还在跑，`pi` 会等它退完才接新任务 |
 | 上下文串了 | `/reset`；或直接删 `AGENT_SESSION_DIR` 里的 `*.jsonl`（先停服务） |

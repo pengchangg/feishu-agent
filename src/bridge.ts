@@ -121,7 +121,7 @@ export class Bridge {
 		this.pi.on("down", (info: { wasActive: boolean }) => {
 			const chatId = this.activeChatId;
 			if (!chatId || !info.wasActive) return;
-			void this.sendText(chatId, "⚠️ Agent 进程异常退出，已自动重启（会话上下文还在）。刚才那个任务需要重发。");
+			void this.sendText(chatId, "⚠️ Agent 进程异常退出，已自动重启。会话上下文已重置，请重发刚才的任务。");
 		});
 	}
 
