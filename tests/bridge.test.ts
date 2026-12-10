@@ -30,6 +30,9 @@ class FakeChannel implements LarkLike {
 	sent: { chatId: string; content: any; opts?: any; messageId: string }[] = [];
 	edits: { messageId: string; text: string }[] = [];
 	updatedCards: { messageId: string; card: any }[] = [];
+	/** 模拟飞书单条消息编辑上限：编辑第 N+1 次时抛“不能再编辑”错误。默认 Infinity 不抛。 */
+	editLimit = Infinity;
+	private editAttempts = 0;
 	private handlers = new Map<string, ((payload: any) => void)[]>();
 	private seq = 0;
 
@@ -50,6 +53,10 @@ class FakeChannel implements LarkLike {
 	}
 
 	async editMessage(messageId: string, text: string) {
+		this.editAttempts += 1;
+		if (this.editAttempts > this.editLimit) {
+			throw { code: 230001, msg: "The message has reached the number of times it can be edited." };
+		}
 		this.edits.push({ messageId, text });
 	}
 
@@ -70,6 +77,11 @@ class FakeChannel implements LarkLike {
 
 	cards(): any[] {
 		return this.sent.filter((m) => m.content.card).map((m) => m.content.card);
+	}
+
+	/** 发出卡片的完整信封（看 opts 里有没有 replyTo）。 */
+	cardEnvelopes(): { chatId: string; content: any; opts?: any; messageId: string }[] {
+		return this.sent.filter((m) => m.content.card);
 	}
 }
 
@@ -162,6 +174,25 @@ test("owner 的任务：回执 → 进度 → 结果", async () => {
 	assert.ok(channel.markdowns().some((m) => m.includes("目录里有 3 个文件")), "应把结果发回去");
 });
 
+test("编辑额度用尽后：结果改用新消息送达，而不是丢在原地编辑里", async () => {
+	const channel = new FakeChannel();
+	channel.editLimit = 0; // 第一次编辑就撞上飞书的 20 次上限
+	const pi = new FakePi();
+	pi.nextRun = async () => result("这是答案正文");
+	const bridge = new Bridge(OWNER_CFG, pi, channel);
+	await bridge.start();
+
+	channel.emit("message", message("跑个任务"));
+	await tick(60);
+
+	assert.equal(channel.edits.length, 0, "额度用尽后不应有成功编辑");
+	assert.ok(
+		channel.texts().some((t) => /✅ 完成/.test(t)),
+		"最终总结应通过新消息送达",
+	);
+	assert.ok(channel.markdowns().some((m) => m.includes("这是答案正文")), "答案仍应单独发回");
+});
+
 test("任务排队：第二条先收到排队提示", async () => {
 	const { channel, pi } = await mount({
 		nextRun: async () => {
@@ -240,6 +271,32 @@ test("确认卡片：owner 点允许 → 回传 confirmed=true 并更新卡片",
 
 	assert.ok(pi.responses.some((r) => r.id === "ui1" && r.confirmed === true), "应回传 confirmed=true");
 	assert.ok(channel.updatedCards.length > 0, "卡片应被更新成已处理");
+});
+
+test("确认卡片必须 reply 到本轮消息，否则会掉出话题", async () => {
+	const { channel, pi } = await mount({
+		nextRun: async () => {
+			pi.emit("ui_request", {
+				id: "ui_t",
+				method: "confirm",
+				title: "危险命令确认",
+				message: "rm -rf /tmp/x",
+				timeout: 300000,
+			});
+			await tick(20);
+			return result("done");
+		},
+	});
+
+	channel.emit("message", message("删掉临时目录"));
+	await tick(80);
+
+	const envelope = channel.cardEnvelopes()[0];
+	assert.ok(envelope, "应发出确认卡片");
+	// SDK 只在带 replyTo 时才调 message.reply，replyInThread 才会生效；
+	// 只传 replyInThread 会走 message.create，卡片平铺到主会话
+	assert.equal(envelope.opts?.replyTo, "om_1", "卡片必须锚到用户的原消息才能在话题内");
+	assert.equal(envelope.opts?.replyInThread, true);
 });
 
 test("卡片点击来自非白名单 → 忽略", async () => {

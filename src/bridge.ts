@@ -37,6 +37,8 @@ interface PendingUi {
 
 const UI_SAFETY_MS = 15_000;
 const PROGRESS_INTERVAL_MS = 2_000;
+/** 进度原地编辑的间隔上限：编辑次数越多间隔越长，避免过早撞上飞书单条消息 20 次的编辑上限。 */
+const PROGRESS_MAX_INTERVAL_MS = 15_000;
 const HELP_TEXT = [
 	"**飞书 ↔ 本地 Pi Agent**",
 	"",
@@ -46,6 +48,27 @@ const HELP_TEXT = [
 	"- 危险命令会弹确认卡片，点按钮或回 `允许` / `拒绝`",
 	"- 只有白名单里的人能指挥它",
 ].join("\n");
+
+type EditOutcome = "edited" | "exhausted" | "failed";
+
+/** 飞书对同一条消息的编辑次数有上限（im.v1.message.update 最多 20 次），撞上后返回这种错误。 */
+function isEditExhausted(error: unknown): boolean {
+	const raw = error as Record<string, any> | null | undefined;
+	if (!raw) return false;
+	const candidates: unknown[] = [
+		raw.msg,
+		raw.message,
+		raw?.response?.data?.msg,
+		raw?.response?.data?.message,
+		raw?.data?.msg,
+		raw?.data?.message,
+	];
+	const haystack = candidates
+		.filter((c): c is string | number => typeof c === "string" || typeof c === "number")
+		.map((c) => String(c).toLowerCase())
+		.join("\n");
+	return haystack.includes("reached the number of times") || haystack.includes("can be edited");
+}
 
 /** 生产用 channel：长连接 + 白名单策略 + 关掉 SDK 自带排队/防抖。 */
 export function createFeishuChannel(cfg: Config): LarkLike {
@@ -79,6 +102,8 @@ export class Bridge {
 	private jobChain: Promise<void> = Promise.resolve();
 	private queueDepth = 0;
 	private activeChatId?: string;
+	/** 本轮任务的消息 id：卡片/提示必须 reply 到它，才会落在同一个话题里。 */
+	private activeMessageId?: string;
 
 	constructor(
 		private readonly cfg: Config,
@@ -189,7 +214,10 @@ export class Bridge {
 			})
 			.finally(() => {
 				this.queueDepth = Math.max(0, this.queueDepth - 1);
-				if (this.queueDepth === 0) this.activeChatId = undefined;
+				if (this.queueDepth === 0) {
+					this.activeChatId = undefined;
+					this.activeMessageId = undefined;
+				}
 			});
 	}
 
@@ -199,8 +227,9 @@ export class Bridge {
 		ackPromise: Promise<string | undefined>,
 	): Promise<void> {
 		const messageId = await ackPromise;
-		const progress = new Progress(this, messageId);
+		const progress = new Progress(this, messageId, msg.chatId, msg.messageId);
 		this.activeChatId = msg.chatId;
+		this.activeMessageId = msg.messageId;
 
 		let result;
 		try {
@@ -314,11 +343,14 @@ export class Bridge {
 	private async onUiRequest(req: UiRequest): Promise<void> {
 		const dialog = req.method === "confirm" || req.method === "select" || req.method === "input" || req.method === "editor";
 		const chatId = this.activeChatId;
+		// 卡片和提示都得 reply 到本轮消息，否则飞书会把它们丢到主会话（message.create 不支持话题）
+		const replyTo = this.activeMessageId;
+		const threadOpts = replyTo ? { replyTo, replyInThread: true } : undefined;
 
 		if (!dialog) {
 			// notify 值得转；其余 setStatus/setWidget 之类在飞书里没意义
 			if (req.method === "notify" && req.message) {
-				if (chatId) await this.sendText(chatId, `🔔 ${req.message}`);
+				if (chatId) await this.sendText(chatId, `🔔 ${req.message}`, threadOpts);
 				else log.debug(`[ui] ${req.message}`);
 			} else {
 				log.debug(`[ui] 忽略 ${req.method}`);
@@ -346,7 +378,7 @@ export class Bridge {
 					],
 					footer: timeoutMs ? `${Math.round(timeoutMs / 1000)} 秒内不点，按拒绝处理；也可以直接回「允许」/「拒绝」` : "也可以直接回「允许」/「拒绝」",
 				});
-				const sent = await this.channel.send(chatId, { card }, { replyInThread: true });
+				const sent = await this.channel.send(chatId, { card }, threadOpts);
 				this.trackPending({
 					id: req.id,
 					kind: "confirm",
@@ -367,7 +399,7 @@ export class Bridge {
 					.filter(Boolean)
 					.join("\n\n");
 				if (options.length === 0) {
-					await this.sendText(chatId, `${title}\n\n（没有可选项，已按取消处理）`);
+					await this.sendText(chatId, `${title}\n\n（没有可选项，已按取消处理）`, threadOpts);
 					this.pi.respondUi(req.id, { cancelled: true });
 					return;
 				}
@@ -381,7 +413,7 @@ export class Bridge {
 					})),
 					footer: timeoutMs ? `${Math.round(timeoutMs / 1000)} 秒内不选按取消处理；也可以回数字` : "也可以回数字",
 				});
-				const sent = await this.channel.send(chatId, { card }, { replyInThread: true });
+				const sent = await this.channel.send(chatId, { card }, threadOpts);
 				this.trackPending({
 					id: req.id,
 					kind: "select",
@@ -398,7 +430,7 @@ export class Bridge {
 
 			if (req.method === "input" || req.method === "editor") {
 				const extra = req.method === "input" && req.placeholder ? `\n示例：${req.placeholder}` : "";
-				await this.sendText(chatId, `⌨️ ${title}${extra}\n\n直接回一条文字就行。`);
+				await this.sendText(chatId, `⌨️ ${title}${extra}\n\n直接回一条文字就行。`, threadOpts);
 				this.trackPending({
 					id: req.id,
 					kind: "text",
@@ -544,9 +576,13 @@ export class Bridge {
 		}
 	}
 
-	private async sendText(chatId: string, text: string): Promise<void> {
+	private async sendText(
+		chatId: string,
+		text: string,
+		opts?: { replyTo?: string; replyInThread?: boolean },
+	): Promise<void> {
 		try {
-			await this.channel.send(chatId, { text });
+			await this.channel.send(chatId, { text }, opts);
 		} catch (error) {
 			log.warn(`[feishu] 发送文本失败: ${errText(error)}`);
 		}
@@ -560,13 +596,21 @@ export class Bridge {
 		}
 	}
 
-	/** Progress 用：编辑回执消息（text 类型才能原地改）。 */
-	async editText(messageId: string, text: string): Promise<void> {
+	/** Progress 用：编辑回执消息（text 类型才能原地改）。返回结果让调用方决定是否切换成新消息。 */
+	async editText(messageId: string, text: string): Promise<EditOutcome> {
 		try {
 			await this.channel.editMessage(messageId, text);
+			return "edited";
 		} catch (error) {
+			if (isEditExhausted(error)) return "exhausted";
 			log.debug(`[feishu] 编辑进度失败: ${errText(error)}`);
+			return "failed";
 		}
+	}
+
+	/** 编辑额度用尽后的兜底：直接发一条新消息，而不是原地编辑。 */
+	async sendFallback(chatId: string, text: string, replyTo?: string): Promise<void> {
+		await this.sendText(chatId, text, replyTo ? { replyTo, replyInThread: true } : undefined);
 	}
 }
 
@@ -584,14 +628,25 @@ class Progress {
 	private readonly activities: ToolActivity[] = [];
 	private tail = "";
 	private notices: string[] = [];
-	private timer: NodeJS.Timeout;
+	private timer: NodeJS.Timeout | undefined;
 	private lastBody = "";
+	private editCount = 0;
+	private exhausted = false;
 
 	constructor(
 		private readonly bridge: Bridge,
 		private readonly messageId: string | undefined,
+		private readonly chatId: string,
+		private readonly replyTo: string | undefined,
 	) {
-		this.timer = setInterval(() => void this.flush(), PROGRESS_INTERVAL_MS);
+		if (this.messageId) this.schedule();
+	}
+
+	/** 编辑次数越多间隔越长，尽量把 20 次编辑额度用到更长的任务上。 */
+	private schedule(): void {
+		if (!this.messageId || this.exhausted) return;
+		const delay = Math.min(PROGRESS_INTERVAL_MS * 2 ** this.editCount, PROGRESS_MAX_INTERVAL_MS);
+		this.timer = setTimeout(() => void this.flush(), delay);
 		this.timer.unref?.();
 	}
 
@@ -627,20 +682,38 @@ class Progress {
 	}
 
 	async flush(): Promise<void> {
-		if (!this.messageId) return;
+		if (!this.messageId || this.exhausted) return;
 		const body = this.render();
-		if (body === this.lastBody) return;
-		this.lastBody = body;
-		await this.bridge.editText(this.messageId, body);
+		if (body !== this.lastBody) {
+			this.lastBody = body;
+			const outcome = await this.bridge.editText(this.messageId, body);
+			if (outcome === "edited") {
+				this.editCount += 1;
+			} else if (outcome === "exhausted") {
+				this.exhausted = true;
+				// 额度用尽：发一条新消息说明还在跑，之后的进度/结果也改用新消息。
+				await this.bridge.sendFallback(this.chatId, body, this.replyTo);
+				return;
+			}
+		}
+		this.schedule();
 	}
 
 	stop(): void {
-		clearInterval(this.timer);
+		if (this.timer) clearTimeout(this.timer);
+		this.timer = undefined;
 	}
 
 	async finish(summary: string): Promise<void> {
 		this.stop();
 		if (!this.messageId) return;
-		await this.bridge.editText(this.messageId, summary);
+		if (this.exhausted) {
+			await this.bridge.sendFallback(this.chatId, summary, this.replyTo);
+			return;
+		}
+		const outcome = await this.bridge.editText(this.messageId, summary);
+		if (outcome === "exhausted") {
+			await this.bridge.sendFallback(this.chatId, summary, this.replyTo);
+		}
 	}
 }
