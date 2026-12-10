@@ -1,0 +1,314 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Bridge, type LarkLike } from "../src/bridge.ts";
+import type { Config } from "../src/config.ts";
+import { setLogLevel } from "../src/log.ts";
+import type { PiLike, RunHandlers, RunResult } from "../src/pi.ts";
+
+setLogLevel("error");
+
+const OWNER = "ou_owner";
+const OWNER_CFG = {
+	envFile: "/tmp/test.env",
+	feishu: { appId: "cli_x", appSecret: "s", domain: "feishu", ownerOpenIds: [OWNER], groupAllowlist: [] },
+	pi: {
+		bin: "pi",
+		cwd: "/tmp",
+		sessionDir: "/tmp/sessions",
+		extraArgs: [],
+		guardExtension: "/tmp/guard.ts",
+		guardTimeoutSec: 300,
+		guardAllowRoots: ["/tmp"],
+	},
+	logLevel: "error",
+} as unknown as Config;
+
+const tick = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+
+class FakeChannel implements LarkLike {
+	botIdentity = { name: "test-bot", openId: "ou_bot" };
+	sent: { chatId: string; content: any; opts?: any; messageId: string }[] = [];
+	edits: { messageId: string; text: string }[] = [];
+	updatedCards: { messageId: string; card: any }[] = [];
+	private handlers = new Map<string, ((payload: any) => void)[]>();
+	private seq = 0;
+
+	on(event: string, handler: (payload: any) => void): void {
+		const list = this.handlers.get(event) ?? [];
+		list.push(handler);
+		this.handlers.set(event, list);
+	}
+
+	emit(event: string, payload: any): void {
+		for (const handler of this.handlers.get(event) ?? []) handler(payload);
+	}
+
+	async send(chatId: string, content: any, opts?: any) {
+		const messageId = `m${++this.seq}`;
+		this.sent.push({ chatId, content, opts, messageId });
+		return { messageId };
+	}
+
+	async editMessage(messageId: string, text: string) {
+		this.edits.push({ messageId, text });
+	}
+
+	async updateCard(messageId: string, card: any) {
+		this.updatedCards.push({ messageId, card });
+	}
+
+	async connect() {}
+	async disconnect() {}
+
+	texts(): string[] {
+		return this.sent.filter((m) => typeof m.content.text === "string").map((m) => m.content.text);
+	}
+
+	markdowns(): string[] {
+		return this.sent.filter((m) => typeof m.content.markdown === "string").map((m) => m.content.markdown);
+	}
+
+	cards(): any[] {
+		return this.sent.filter((m) => m.content.card).map((m) => m.content.card);
+	}
+}
+
+class FakePi implements PiLike {
+	isBusy = false;
+	runs: string[] = [];
+	responses: Record<string, any>[] = [];
+	aborts = 0;
+	resets = 0;
+	nextRun: (message: string, handlers: RunHandlers) => Promise<RunResult> = async () => result("收到");
+	private handlers = new Map<string, ((payload: any) => void)[]>();
+
+	on(event: string, listener: (payload: any) => void): void {
+		const list = this.handlers.get(event) ?? [];
+		list.push(listener);
+		this.handlers.set(event, list);
+	}
+
+	emit(event: string, payload: any): void {
+		for (const handler of this.handlers.get(event) ?? []) handler(payload);
+	}
+
+	async run(message: string, handlers: RunHandlers = {}): Promise<RunResult> {
+		this.runs.push(message);
+		this.isBusy = true;
+		try {
+			return await this.nextRun(message, handlers);
+		} finally {
+			this.isBusy = false;
+		}
+	}
+
+	async abort() {
+		this.aborts += 1;
+	}
+
+	async newSession() {
+		this.resets += 1;
+	}
+
+	async getState() {
+		return { model: { provider: "homelab", id: "test-model" }, messageCount: 7, sessionFile: "/tmp/s.jsonl" };
+	}
+
+	respondUi(id: string, payload: Record<string, unknown>) {
+		this.responses.push({ id, ...payload });
+	}
+}
+
+function result(text: string, overrides: Partial<RunResult> = {}): RunResult {
+	return { handled: false, aborted: false, text, toolCalls: 1, errors: [], durationMs: 1000, ...overrides };
+}
+
+function message(content: string, senderId = OWNER) {
+	return { chatId: "oc_chat", messageId: "om_1", senderId, content } as any;
+}
+
+async function mount(options: { nextRun?: FakePi["nextRun"] } = {}) {
+	const channel = new FakeChannel();
+	const pi = new FakePi();
+	if (options.nextRun) pi.nextRun = options.nextRun;
+	const bridge = new Bridge(OWNER_CFG, pi, channel);
+	await bridge.start();
+	return { channel, pi, bridge };
+}
+
+test("非白名单用户的消息被静默忽略", async () => {
+	const { channel, pi } = await mount();
+	channel.emit("message", message("帮我看下磁盘", "ou_stranger"));
+	await tick();
+	assert.equal(pi.runs.length, 0);
+	assert.equal(channel.sent.length, 0);
+});
+
+test("owner 的任务：回执 → 进度 → 结果", async () => {
+	const { channel, pi } = await mount({
+		nextRun: async (_m, handlers) => {
+			handlers.onToolStart?.({ toolName: "bash", summary: "ls -la", at: Date.now() });
+			handlers.onDelta?.("正在看目录…");
+			return result("目录里有 3 个文件");
+		},
+	});
+
+	channel.emit("message", message("看下当前目录"));
+	await tick(60);
+
+	assert.deepEqual(pi.runs, ["看下当前目录"]);
+	assert.match(channel.texts()[0] ?? "", /收到/);
+	assert.ok(channel.edits.some((e) => /✅ 完成/.test(e.text)), "应有完成回执");
+	assert.ok(channel.markdowns().some((m) => m.includes("目录里有 3 个文件")), "应把结果发回去");
+});
+
+test("任务排队：第二条先收到排队提示", async () => {
+	const { channel, pi } = await mount({
+		nextRun: async () => {
+			await tick(80);
+			return result("ok");
+		},
+	});
+
+	channel.emit("message", message("第一个任务"));
+	await tick(10);
+	channel.emit("message", message("第二个任务"));
+	await tick(250);
+
+	assert.deepEqual(pi.runs, ["第一个任务", "第二个任务"]);
+	assert.ok(
+		channel.texts().some((t) => /排队/.test(t)),
+		"第二条应提示排队",
+	);
+});
+
+test("/help 与 /status 走命令分支，不进 Agent", async () => {
+	const { channel, pi } = await mount();
+	channel.emit("message", message("/help"));
+	await tick();
+	channel.emit("message", message("/status"));
+	await tick();
+
+	assert.equal(pi.runs.length, 0);
+	const all = [...channel.markdowns(), ...channel.texts()].join("\n");
+	assert.match(all, /Agent 状态/);
+	assert.match(all, /homelab\/test-model/);
+	assert.match(all, /用法|直接发消息/);
+});
+
+test("/reset 与 /stop", async () => {
+	const { channel, pi } = await mount();
+	channel.emit("message", message("/reset"));
+	await tick();
+	assert.equal(pi.resets, 1);
+
+	channel.emit("message", message("/stop"));
+	await tick();
+	assert.match(channel.texts().join("\n"), /没有在跑/);
+});
+
+test("确认卡片：owner 点允许 → 回传 confirmed=true 并更新卡片", async () => {
+	const { channel, pi } = await mount({
+		nextRun: async () => {
+			pi.emit("ui_request", {
+				id: "ui1",
+				method: "confirm",
+				title: "危险命令确认",
+				message: "rm -rf /tmp/x",
+				timeout: 300000,
+			});
+			await tick(20);
+			return result("done");
+		},
+	});
+
+	channel.emit("message", message("删掉临时目录"));
+	await tick(80);
+
+	const card = channel.cards()[0];
+	assert.ok(card, "应发出确认卡片");
+	const action = card.elements.find((el: any) => el.tag === "action");
+	const allow = action.actions.find((b: any) => b.value.v === true);
+	assert.ok(allow, "应有允许按钮");
+
+	channel.emit("cardAction", {
+		messageId: "card-1",
+		operator: { openId: OWNER },
+		action: { value: allow.value },
+	});
+	await tick();
+
+	assert.ok(pi.responses.some((r) => r.id === "ui1" && r.confirmed === true), "应回传 confirmed=true");
+	assert.ok(channel.updatedCards.length > 0, "卡片应被更新成已处理");
+});
+
+test("卡片点击来自非白名单 → 忽略", async () => {
+	const { channel, pi } = await mount({
+		nextRun: async () => {
+			pi.emit("ui_request", { id: "ui2", method: "confirm", title: "确认", message: "x" });
+			await tick(10);
+			return result("done");
+		},
+	});
+	channel.emit("message", message("干活"));
+	await tick(60);
+
+	channel.emit("cardAction", {
+		messageId: "card-2",
+		operator: { openId: "ou_stranger" },
+		action: { value: { k: "ui", id: "ui2", v: true } },
+	});
+	await tick();
+	assert.equal(pi.responses.length, 0);
+});
+
+test("选择题可以用文字回数字", async () => {
+	const { channel, pi } = await mount({
+		nextRun: async () => {
+			pi.emit("ui_request", { id: "ui3", method: "select", title: "用哪个模型", options: ["flash", "pro"] });
+			await tick(10);
+			return result("done");
+		},
+	});
+	channel.emit("message", message("挑一个"));
+	await tick(60);
+
+	channel.emit("message", message("2"));
+	await tick();
+
+	const response = pi.responses.find((r) => r.id === "ui3");
+	assert.equal(response?.value, "pro");
+});
+
+test("输入类请求用下一条文字回答", async () => {
+	const { channel, pi } = await mount({
+		nextRun: async () => {
+			pi.emit("ui_request", { id: "ui4", method: "input", title: "输入提交信息" });
+			await tick(10);
+			return result("done");
+		},
+	});
+	channel.emit("message", message("提交代码"));
+	await tick(60);
+
+	channel.emit("message", message("fix: 修个 bug"));
+	await tick();
+
+	const response = pi.responses.find((r) => r.id === "ui4");
+	assert.equal(response?.value, "fix: 修个 bug");
+	assert.equal(pi.runs.length, 1, "输入的文字不该被当成新任务");
+});
+
+test("pi 进程挂了会通知当前对话", async () => {
+	const { channel, pi } = await mount({
+		nextRun: async () => {
+			await tick(50);
+			return result("done");
+		},
+	});
+	channel.emit("message", message("跑个长任务"));
+	await tick(10);
+	pi.emit("down", { wasActive: true });
+	await tick(80);
+	assert.ok(channel.texts().some((t) => /异常退出/.test(t)));
+});

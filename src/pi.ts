@@ -38,6 +38,17 @@ export interface RunResult {
 	durationMs: number;
 }
 
+/** Bridge 需要的最小 pi 能力（抽出来方便用假 pi 跑测试）。 */
+export interface PiLike {
+	readonly isBusy: boolean;
+	on(event: string, listener: (payload: any) => void): unknown;
+	run(message: string, handlers?: RunHandlers): Promise<RunResult>;
+	abort(): Promise<void>;
+	newSession(): Promise<void>;
+	getState(): Promise<any>;
+	respondUi(id: string, payload: Record<string, unknown>): void;
+}
+
 interface PendingCommand {
 	resolve: (value: any) => void;
 	reject: (error: Error) => void;

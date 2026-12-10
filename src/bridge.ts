@@ -3,13 +3,23 @@ import {
 	Domain,
 	LoggerLevel,
 	type CardActionEvent,
-	type LarkChannel,
 	type NormalizedMessage,
 } from "@larksuiteoapi/node-sdk";
 import type { Config } from "./config.js";
 import { codeBlock, confirmCard, decidedCard } from "./cards.js";
 import { errText, log } from "./log.js";
-import { PiRpc, truncate, type ToolActivity, type UiRequest } from "./pi.js";
+import { truncate, type PiLike, type ToolActivity, type UiRequest } from "./pi.js";
+
+/** Bridge 用到的 channel 能力（抽出来是为了能拿假 channel 跑测试）。 */
+export interface LarkLike {
+	on(event: string, handler: (payload: any) => void): unknown;
+	send(chatId: string, content: any, opts?: any): Promise<{ messageId: string }>;
+	editMessage(messageId: string, text: string): Promise<unknown>;
+	updateCard(messageId: string, card: unknown): Promise<unknown>;
+	connect(): Promise<void>;
+	disconnect(): Promise<void>;
+	botIdentity?: { name?: string; openId?: string };
+}
 
 type PendingKind = "confirm" | "select" | "text";
 
@@ -37,8 +47,33 @@ const HELP_TEXT = [
 	"- 只有白名单里的人能指挥它",
 ].join("\n");
 
+/** 生产用 channel：长连接 + 白名单策略 + 关掉 SDK 自带排队/防抖。 */
+export function createFeishuChannel(cfg: Config): LarkLike {
+	const channel = createLarkChannel({
+		appId: cfg.feishu.appId,
+		appSecret: cfg.feishu.appSecret,
+		domain: resolveDomain(cfg.feishu.domain),
+		loggerLevel: LoggerLevel.info,
+		transport: "websocket",
+		policy: {
+			dmMode: "allowlist",
+			dmAllowlist: [...cfg.feishu.ownerOpenIds],
+			groupAllowlist: cfg.feishu.groupAllowlist.length > 0 ? [...cfg.feishu.groupAllowlist] : undefined,
+			requireMention: true,
+			respondToMentionAll: false,
+		},
+		safety: {
+			// 我们自己串行化任务；SDK 的聊天队列会把卡片点击也一起堵住
+			chatQueue: { enabled: false },
+			batch: { text: { delayMs: 0 } },
+		},
+		outbound: { textChunkLimit: 3500 },
+	});
+	return channel as unknown as LarkLike;
+}
+
 export class Bridge {
-	private readonly channel: LarkChannel;
+	private readonly channel: LarkLike;
 	private readonly pendingUi = new Map<string, PendingUi>();
 	private jobChain: Promise<void> = Promise.resolve();
 	private queueDepth = 0;
@@ -46,28 +81,10 @@ export class Bridge {
 
 	constructor(
 		private readonly cfg: Config,
-		private readonly pi: PiRpc,
+		private readonly pi: PiLike,
+		channel?: LarkLike,
 	) {
-		this.channel = createLarkChannel({
-			appId: cfg.feishu.appId,
-			appSecret: cfg.feishu.appSecret,
-			domain: resolveDomain(cfg.feishu.domain),
-			loggerLevel: LoggerLevel.info,
-			transport: "websocket",
-			policy: {
-				dmMode: "allowlist",
-				dmAllowlist: [...cfg.feishu.ownerOpenIds],
-				groupAllowlist: cfg.feishu.groupAllowlist.length > 0 ? [...cfg.feishu.groupAllowlist] : undefined,
-				requireMention: true,
-				respondToMentionAll: false,
-			},
-			safety: {
-				// 我们自己串行化任务；SDK 的聊天队列会把卡片点击也一起堵住
-				chatQueue: { enabled: false },
-				batch: { text: { delayMs: 0 } },
-			},
-			outbound: { textChunkLimit: 3500 },
-		});
+		this.channel = channel ?? createFeishuChannel(cfg);
 	}
 
 	async start(): Promise<void> {

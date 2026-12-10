@@ -49,10 +49,9 @@ test("rm -rf 用户拒绝则 block", async () => {
 	assert.match(result.reason, /拒绝/);
 });
 
-test("超时（select 返回 undefined）按拒绝处理", async () => {
+test("确认框没选（超时 / undefined）按拒绝处理", async () => {
 	const { call } = mount(undefined);
 	const result = await call({ toolName: "bash", input: { command: "sudo systemctl restart nginx" } });
-	// select 返回 undefined 是「没选」；但普通命令也返回 undefined，这里用危险命令验证 block
 	assert.equal(result?.block, true);
 });
 

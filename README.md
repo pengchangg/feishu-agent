@@ -96,7 +96,16 @@ journalctl --user -u feishu-agent -f
 - `pi` 以 `pengchang` 身份跑，能碰 `pengchang` 能碰的一切；`AGENT_CWD` 只影响工具默认目录，不限制访问范围。
 - 飞书侧 App Secret 等价于机器人身份，泄露就换新的。
 
-## 六、排错
+## 六、开发
+
+```bash
+npm run typecheck          # tsc --noEmit
+npm test                   # 23 条：guard 规则、卡片结构、Bridge 全流程（假 channel + 假 pi）
+```
+
+`tests/bridge.test.ts` 用假 channel/假 pi 跑完了白名单、排队、命令分支、确认卡片、文字兜底、进程崩溃通知；真正连飞书只需要填 `.env` 后 `npm start` 验证一次。
+
+## 七、排错
 
 | 现象 | 排查 |
 |---|---|
@@ -105,4 +114,5 @@ journalctl --user -u feishu-agent -f
 | 群里 @ 没反应 | 群 `chat_id` 不在 `FEISHU_GROUP_ALLOWLIST`，或没 @ 到机器人 |
 | 卡片按钮点了没反应 | 后台没订阅 `card.action.trigger` 回调；先用文字「允许」 |
 | 任务一直「⏳ 收到」 | `pi` 子进程挂了会自动重启，`/status` 看状态；`journalctl` 里搜 `[pi]` |
+| `/stop` 之后下一条很慢 | 被中止那轮的工具进程（比如 `sleep`）还在跑，`pi` 会等它退完才接新任务 |
 | 上下文串了 | `/reset`；或直接删 `AGENT_SESSION_DIR` 里的 `*.jsonl`（先停服务） |
