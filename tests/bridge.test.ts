@@ -32,6 +32,8 @@ class FakeChannel implements LarkLike {
 	updatedCards: { messageId: string; card: any }[] = [];
 	/** 模拟飞书单条消息编辑上限：编辑第 N+1 次时抛“不能再编辑”错误。默认 Infinity 不抛。 */
 	editLimit = Infinity;
+	/** 模拟编辑接口的延迟（毫秒），用来造出“收尾时还有一次编辑在飞”的场景。 */
+	editDelayMs = 0;
 	private editAttempts = 0;
 	private handlers = new Map<string, ((payload: any) => void)[]>();
 	private seq = 0;
@@ -54,6 +56,7 @@ class FakeChannel implements LarkLike {
 
 	async editMessage(messageId: string, text: string) {
 		this.editAttempts += 1;
+		if (this.editDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, this.editDelayMs));
 		if (this.editAttempts > this.editLimit) {
 			throw { code: 230001, msg: "The message has reached the number of times it can be edited." };
 		}
@@ -273,7 +276,7 @@ test("确认卡片：owner 点允许 → 回传 confirmed=true 并更新卡片",
 	assert.ok(channel.updatedCards.length > 0, "卡片应被更新成已处理");
 });
 
-test("确认卡片必须 reply 到本轮消息，否则会掉出话题", async () => {
+test("确认卡片必须平铺到会话主列表（reply 进话题等于用户看不到）", async () => {
 	const { channel, pi } = await mount({
 		nextRun: async () => {
 			pi.emit("ui_request", {
@@ -293,10 +296,31 @@ test("确认卡片必须 reply 到本轮消息，否则会掉出话题", async (
 
 	const envelope = channel.cardEnvelopes()[0];
 	assert.ok(envelope, "应发出确认卡片");
-	// SDK 只在带 replyTo 时才调 message.reply，replyInThread 才会生效；
-	// 只传 replyInThread 会走 message.create，卡片平铺到主会话
-	assert.equal(envelope.opts?.replyTo, "om_1", "卡片必须锚到用户的原消息才能在话题内");
-	assert.equal(envelope.opts?.replyInThread, true);
+	// 带 replyTo/replyInThread 会走 message.reply，卡片落在话题里，主列表看不见
+	assert.equal(envelope.opts, undefined, "卡片必须走 message.create 平铺，不能 reply 进话题");
+});
+
+test("任务收尾后进度循环必须停下（否则回执永远停在「⏳ 处理中」）", async () => {
+	const channel = new FakeChannel();
+	channel.editDelayMs = 100; // 编辑慢，保证收尾时有一次编辑还在飞
+	const pi = new FakePi();
+	pi.nextRun = async (_m, handlers) => {
+		handlers.onToolStart?.({ toolName: "bash", summary: "sleep 1", at: Date.now() });
+		await tick(35);
+		return result("ok");
+	};
+	const bridge = new Bridge(OWNER_CFG, pi, channel, { progressIntervalMs: 30 });
+	await bridge.start();
+
+	channel.emit("message", message("跑个长任务"));
+	await tick(300); // 等收尾、finish 落地
+
+	const settled = channel.edits.length;
+	assert.match(channel.edits.at(-1)?.text ?? "", /✅ 完成/, "收尾后最后一条编辑应是完成回执");
+
+	await tick(400); // 再等十几个周期
+	assert.equal(channel.edits.length, settled, "收尾后不该再有任何进度编辑");
+	assert.match(channel.edits.at(-1)?.text ?? "", /✅ 完成/, "回执不能被旧的「处理中」盖回去");
 });
 
 test("卡片点击来自非白名单 → 忽略", async () => {

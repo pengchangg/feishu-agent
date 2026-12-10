@@ -108,7 +108,7 @@ journalctl --user -u feishu-agent -f
 
 ```bash
 npm run typecheck          # tsc --noEmit
-npm test                   # 26 条：guard 规则、卡片结构、Bridge 全流程（假 channel + 假 pi）
+npm test                   # 27 条：guard 规则、卡片结构、Bridge 全流程（假 channel + 假 pi）
 ```
 
 `tests/bridge.test.ts` 用假 channel/假 pi 跑完了白名单、排队、命令分支、确认卡片、文字兜底、进程崩溃通知；真正连飞书只需要填 `.env` 后 `npm start` 验证一次。
@@ -121,6 +121,8 @@ npm test                   # 26 条：guard 规则、卡片结构、Bridge 全�
 | 日志「非白名单用户」 | 把日志里的 open_id 加到 `OWNER_OPEN_IDS` 后重启 |
 | 群里 @ 没反应 | 群 `chat_id` 不在 `FEISHU_GROUP_ALLOWLIST`，或没 @ 到机器人 |
 | 卡片按钮点了没反应 | 后台没订阅 `card.action.trigger` 回调；先用文字「允许」 |
+| 确认卡片压根没出现 | 卡片是**平铺**在主会话里的（不进话题），先到当前会话主列表看；`journalctl` 里搜 `[ui] 已发`。日志写 `没有活动对话，自动拒绝` 说明那条 ui 请求到达时桥接没在跑任务（多半是进程刚重启/双开） |
+| 回执卡在「⏳ 处理中」不动 | 老版本 bug（收尾时在飞的那次编辑会重新排期）已在 `5f4b74b` 之后修掉；升级后 `systemctl --user restart feishu-agent` 即可 |
 | 任务一直「⏳ 收到」 | `pi` 子进程挂了会自动重启，`/status` 看状态；`journalctl` 里搜 `[pi]` |
 | 崩溃后 Agent 不记得刚才聊了什么 | 正常：重启就是新会话，重发任务；只有进程不倒时才连续 |
 | `/stop` 之后下一条很慢 | 被中止那轮的工具进程（比如 `sleep`）还在跑，`pi` 会等它退完才接新任务 |
