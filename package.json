@@ -1,0 +1,21 @@
+{
+  "name": "feishu-agent",
+  "version": "0.1.0",
+  "description": "Feishu bot bridge to the local Pi coding agent (WebSocket long connection + Pi RPC subprocess)",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "1.77.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}

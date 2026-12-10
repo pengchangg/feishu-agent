@@ -1,0 +1,83 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+/** 极简 .env 解析：KEY=VALUE、# 注释、可选引号，不覆盖已存在的环境变量。 */
+function loadDotenv(file: string): void {
+	if (!fs.existsSync(file)) return;
+	const raw = fs.readFileSync(file, "utf8");
+	for (const line of raw.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed || trimmed.startsWith("#")) continue;
+		const m = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(trimmed);
+		if (!m) continue;
+		const key = m[1]!;
+		let value = m[2]!;
+		if (
+			(value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+			(value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+		) {
+			value = value.slice(1, -1);
+		}
+		if (process.env[key] === undefined) process.env[key] = value;
+	}
+}
+
+const envFile = process.env.FEISHU_AGENT_ENV ?? path.join(process.cwd(), ".env");
+loadDotenv(envFile);
+
+function required(name: string): string {
+	const v = process.env[name];
+	if (!v || v.trim() === "") {
+		console.error(`[config] 缺少必需的环境变量 ${name}（检查 ${envFile}）`);
+		process.exit(1);
+	}
+	return v.trim();
+}
+
+function optional(name: string): string | undefined {
+	const v = process.env[name];
+	return v && v.trim() !== "" ? v.trim() : undefined;
+}
+
+function list(name: string): string[] {
+	const v = optional(name);
+	if (!v) return [];
+	return v
+		.split(",")
+		.map((s) => s.trim())
+		.filter(Boolean);
+}
+
+const ownerOpenIds = list("OWNER_OPEN_IDS");
+if (ownerOpenIds.length === 0) {
+	console.error("[config] OWNER_OPEN_IDS 不能为空：不给白名单等于把机器交给所有人");
+	process.exit(1);
+}
+
+const piCwd = optional("AGENT_CWD") ?? path.join(os.homedir(), "Development");
+
+export const config = {
+	envFile,
+	feishu: {
+		appId: required("FEISHU_APP_ID"),
+		appSecret: required("FEISHU_APP_SECRET"),
+		domain: optional("FEISHU_DOMAIN") ?? "feishu",
+		ownerOpenIds,
+		groupAllowlist: list("FEISHU_GROUP_ALLOWLIST"),
+	},
+	pi: {
+		bin: optional("AGENT_PI_BIN") ?? "pi",
+		cwd: piCwd,
+		sessionDir: optional("AGENT_SESSION_DIR") ?? path.join(os.homedir(), ".local/state/feishu-agent/sessions"),
+		model: optional("AGENT_MODEL"),
+		thinking: optional("AGENT_THINKING"),
+		extraArgs: (optional("AGENT_PI_ARGS") ?? "").split(/\s+/).filter(Boolean),
+		guardExtension: path.resolve(import.meta.dirname, "../pi-extension/guard.ts"),
+		guardTimeoutSec: Number(optional("GUARD_TIMEOUT_SEC") ?? 300),
+		guardAllowRoots: (optional("GUARD_ALLOW_ROOTS") ?? piCwd).split(":").filter(Boolean),
+	},
+	logLevel: (optional("LOG_LEVEL") ?? "info") as "debug" | "info" | "warn" | "error",
+} as const;
+
+export type Config = typeof config;

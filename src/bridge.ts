@@ -1,0 +1,604 @@
+import {
+	createLarkChannel,
+	Domain,
+	LoggerLevel,
+	type CardActionEvent,
+	type LarkChannel,
+	type NormalizedMessage,
+} from "@larksuiteoapi/node-sdk";
+import type { Config } from "./config.js";
+import { codeBlock, confirmCard, decidedCard } from "./cards.js";
+import { errText, log } from "./log.js";
+import { PiRpc, truncate, type ToolActivity, type UiRequest } from "./pi.js";
+
+type PendingKind = "confirm" | "select" | "text";
+
+interface PendingUi {
+	id: string;
+	kind: PendingKind;
+	chatId: string;
+	messageId?: string;
+	title: string;
+	body: string;
+	options?: string[];
+	createdAt: number;
+	timer?: NodeJS.Timeout;
+}
+
+const UI_SAFETY_MS = 15_000;
+const PROGRESS_INTERVAL_MS = 2_000;
+const HELP_TEXT = [
+	"**飞书 ↔ 本地 Pi Agent**",
+	"",
+	"- 直接发消息 = 给 Agent 下任务（读文件、跑命令、改代码）",
+	"- `/status` 查看状态，`/stop` 中止当前任务",
+	"- `/reset` 清空对话上下文（开新会话）",
+	"- 危险命令会弹确认卡片，点按钮或回 `允许` / `拒绝`",
+	"- 只有白名单里的人能指挥它",
+].join("\n");
+
+export class Bridge {
+	private readonly channel: LarkChannel;
+	private readonly pendingUi = new Map<string, PendingUi>();
+	private jobChain: Promise<void> = Promise.resolve();
+	private queueDepth = 0;
+	private activeChatId?: string;
+
+	constructor(
+		private readonly cfg: Config,
+		private readonly pi: PiRpc,
+	) {
+		this.channel = createLarkChannel({
+			appId: cfg.feishu.appId,
+			appSecret: cfg.feishu.appSecret,
+			domain: resolveDomain(cfg.feishu.domain),
+			loggerLevel: LoggerLevel.info,
+			transport: "websocket",
+			policy: {
+				dmMode: "allowlist",
+				dmAllowlist: [...cfg.feishu.ownerOpenIds],
+				groupAllowlist: cfg.feishu.groupAllowlist.length > 0 ? [...cfg.feishu.groupAllowlist] : undefined,
+				requireMention: true,
+				respondToMentionAll: false,
+			},
+			safety: {
+				// 我们自己串行化任务；SDK 的聊天队列会把卡片点击也一起堵住
+				chatQueue: { enabled: false },
+				batch: { text: { delayMs: 0 } },
+			},
+			outbound: { textChunkLimit: 3500 },
+		});
+	}
+
+	async start(): Promise<void> {
+		this.registerHandlers();
+		await this.channel.connect();
+		const bot = this.channel.botIdentity;
+		log.info(`[feishu] 长连接已建立${bot ? `，机器人：${bot.name}（${bot.openId}）` : ""}`);
+		log.info(`[feishu] 白名单 open_id：${this.cfg.feishu.ownerOpenIds.join(", ")}`);
+		log.info(`[agent] cwd=${this.cfg.pi.cwd} 会话目录=${this.cfg.pi.sessionDir}`);
+	}
+
+	async stop(): Promise<void> {
+		for (const [, pending] of this.pendingUi) clearTimeout(pending.timer);
+		this.pendingUi.clear();
+		try {
+			await this.channel.disconnect();
+		} catch (error) {
+			log.warn(`[feishu] 断开失败: ${errText(error)}`);
+		}
+	}
+
+	private registerHandlers(): void {
+		this.channel.on("message", (msg) => this.onMessage(msg));
+		this.channel.on("cardAction", (evt) => this.onCardAction(evt));
+		this.channel.on("reject", (evt) => log.debug(`[feishu] 忽略消息 ${evt.messageId}（${evt.reason}）`));
+		this.channel.on("botAdded", (evt) => {
+			void this.channel
+				.send(evt.chatId, { markdown: "👋 我是本地 Pi Agent 的飞书入口。发消息给我就能下任务，发 `/help` 看用法。" })
+				.catch((error) => log.warn(`[feishu] 欢迎语发送失败: ${errText(error)}`));
+		});
+		this.channel.on("error", (error) => log.error(`[feishu] ${error.code}: ${error.message}`));
+
+		this.pi.on("ui_request", (req: UiRequest) => void this.onUiRequest(req));
+		this.pi.on("down", (info: { wasActive: boolean }) => {
+			const chatId = this.activeChatId;
+			if (!chatId || !info.wasActive) return;
+			void this.sendText(chatId, "⚠️ Agent 进程异常退出，已自动重启（会话上下文还在）。刚才那个任务需要重发。");
+		});
+	}
+
+	private isOwner(openId: string | undefined): boolean {
+		return !!openId && this.cfg.feishu.ownerOpenIds.includes(openId);
+	}
+
+	// ── 入站消息 ────────────────────────────────────────────
+
+	private async onMessage(msg: NormalizedMessage): Promise<void> {
+		if (!this.isOwner(msg.senderId)) {
+			log.warn(`[feishu] 非白名单用户 ${msg.senderId} 发来消息，已忽略`);
+			return;
+		}
+		const text = msg.content.trim();
+		if (!text) {
+			await this.sendText(msg.chatId, "（这条消息没有文字内容，v1 只处理文本）");
+			return;
+		}
+		if (this.tryResolvePendingText(msg, text)) return;
+		if (text.startsWith("/")) {
+			await this.handleCommand(msg, text);
+			return;
+		}
+		this.enqueue(msg, text);
+	}
+
+	private enqueue(msg: NormalizedMessage, text: string): void {
+		const ahead = this.queueDepth;
+		this.queueDepth += 1;
+		const ack = this.replyAndGetId(
+			msg,
+			ahead > 0 ? `⏳ 已排队（前面还有 ${ahead} 个任务）` : "⏳ 收到，开始处理…",
+		);
+		this.jobChain = this.jobChain
+			.then(() => this.execute(msg, text, ack))
+			.catch((error) => {
+				log.error(`[agent] 任务异常: ${errText(error)}`);
+				void this.sendText(msg.chatId, `❌ 任务执行失败：${errText(error)}`);
+			})
+			.finally(() => {
+				this.queueDepth = Math.max(0, this.queueDepth - 1);
+				if (this.queueDepth === 0) this.activeChatId = undefined;
+			});
+	}
+
+	private async execute(
+		msg: NormalizedMessage,
+		text: string,
+		ackPromise: Promise<string | undefined>,
+	): Promise<void> {
+		const messageId = await ackPromise;
+		const progress = new Progress(this, messageId);
+		this.activeChatId = msg.chatId;
+
+		let result;
+		try {
+			result = await this.pi.run(text, {
+				onDelta: (delta) => progress.onDelta(delta),
+				onToolStart: (activity) => progress.onToolStart(activity),
+				onToolEnd: (toolName, isError) => progress.onToolEnd(toolName, isError),
+				onNotice: (notice) => progress.onNotice(notice),
+			});
+		} catch (error) {
+			progress.stop();
+			await progress.finish(`❌ 没能跑起来：${errText(error)}`);
+			return;
+		}
+
+		const seconds = Math.round(result.durationMs / 1000);
+		if (result.aborted) {
+			progress.stop();
+			await progress.finish(`🛑 已中止 · ${seconds}s`);
+			return;
+		}
+		if (result.handled) {
+			progress.stop();
+			await progress.finish("✅ 已处理");
+			return;
+		}
+
+		progress.stop();
+		await progress.finish(`✅ 完成 · ${seconds}s · ${result.toolCalls} 步`);
+
+		const answer = result.text.trim();
+		if (answer) {
+			await this.sendMarkdown(msg, answer);
+		} else if (result.errors.length > 0) {
+			await this.sendMarkdown(msg, `⚠️ 没有文字输出，但有报错：\n\n${codeBlock(result.errors.join("\n"))}`);
+		} else {
+			await this.sendMarkdown(msg, "✅ 完成（这一轮没有文字输出）");
+		}
+	}
+
+	private async handleCommand(msg: NormalizedMessage, text: string): Promise<void> {
+		const [rawCmd, ...rest] = text.split(/\s+/);
+		const cmd = (rawCmd ?? "").toLowerCase();
+		switch (cmd) {
+			case "/help":
+			case "/start": {
+				await this.sendMarkdown(msg, HELP_TEXT);
+				return;
+			}
+			case "/reset":
+			case "/new": {
+				await this.pi.abort();
+				try {
+					await this.pi.newSession();
+					await this.sendText(msg.chatId, "🆕 新会话已开始，之前的上下文不再带过来。");
+				} catch (error) {
+					await this.sendText(msg.chatId, `❌ 重置失败：${errText(error)}`);
+				}
+				return;
+			}
+			case "/stop":
+			case "/abort": {
+				if (!this.pi.isBusy) {
+					await this.sendText(msg.chatId, "现在没有在跑的任务。");
+					return;
+				}
+				await this.sendText(msg.chatId, "🛑 正在中止…");
+				await this.pi.abort();
+				return;
+			}
+			case "/status": {
+				await this.sendStatus(msg);
+				return;
+			}
+			case "/model": {
+				const wanted = rest.join(" ").trim();
+				await this.sendText(
+					msg.chatId,
+					wanted
+						? "模型切换暂时只能在 pi 配置里改（改完重启 feishu-agent.service）。"
+						: "模型由 pi 自身配置决定（`~/.pi/agent/settings.json`）。",
+				);
+				return;
+			}
+			default:
+				await this.sendText(msg.chatId, `未知命令 ${cmd}，发 /help 看用法。`);
+		}
+	}
+
+	private async sendStatus(msg: NormalizedMessage): Promise<void> {
+		let state: any = undefined;
+		try {
+			state = await this.pi.getState();
+		} catch (error) {
+			log.warn(`[agent] get_state 失败: ${errText(error)}`);
+		}
+		const model = state?.model ? `${state.model.provider}/${state.model.id}` : "未知";
+		const lines = [
+			"**Agent 状态**",
+			`- 模型：${model}`,
+			`- 正在跑：${this.pi.isBusy ? "是" : "否"}`,
+			`- 排队任务：${this.queueDepth}`,
+			`- 消息数：${state?.messageCount ?? "?"}`,
+			`- 会话文件：${state?.sessionFile ?? "?"}`,
+		];
+		await this.sendMarkdown(msg, lines.join("\n"));
+	}
+
+	// ── 扩展 UI（确认卡片 / 文本输入）──────────────────────────
+
+	private async onUiRequest(req: UiRequest): Promise<void> {
+		const dialog = req.method === "confirm" || req.method === "select" || req.method === "input" || req.method === "editor";
+		const chatId = this.activeChatId;
+
+		if (!dialog) {
+			// notify 值得转；其余 setStatus/setWidget 之类在飞书里没意义
+			if (req.method === "notify" && req.message) {
+				if (chatId) await this.sendText(chatId, `🔔 ${req.message}`);
+				else log.debug(`[ui] ${req.message}`);
+			} else {
+				log.debug(`[ui] 忽略 ${req.method}`);
+			}
+			return;
+		}
+
+		if (!chatId) {
+			log.warn(`[ui] ${req.method} 请求没有活动对话，自动拒绝`);
+			this.pi.respondUi(req.id, { cancelled: true });
+			return;
+		}
+		const title = req.title ?? "Agent 需要你确认";
+		const timeoutMs = typeof req.timeout === "number" && req.timeout > 0 ? req.timeout : undefined;
+
+		try {
+			if (req.method === "confirm") {
+				const body = [title, req.message].filter(Boolean).join("\n\n");
+				const card = confirmCard({
+					title: "⚠️ 需要你确认",
+					body,
+					buttons: [
+						{ label: "✅ 允许", type: "primary", value: { k: "ui", id: req.id, v: true } },
+						{ label: "⛔ 拒绝", type: "danger", value: { k: "ui", id: req.id, v: false } },
+					],
+					footer: timeoutMs ? `${Math.round(timeoutMs / 1000)} 秒内不点，按拒绝处理；也可以直接回「允许」/「拒绝」` : "也可以直接回「允许」/「拒绝」",
+				});
+				const sent = await this.channel.send(chatId, { card }, { replyInThread: true });
+				this.trackPending({
+					id: req.id,
+					kind: "confirm",
+					chatId,
+					messageId: sent.messageId,
+					title: "⚠️ 需要你确认",
+					body,
+					options: ["允许", "拒绝"],
+					createdAt: Date.now(),
+					timer: this.expiry(req),
+				});
+				return;
+			}
+
+			if (req.method === "select") {
+				const options = (req.options ?? []).slice(0, 5);
+				const body = [title, `可选：${(req.options ?? []).map((o, i) => `${i + 1}. ${o}`).join(" / ")}`]
+					.filter(Boolean)
+					.join("\n\n");
+				if (options.length === 0) {
+					await this.sendText(chatId, `${title}\n\n（没有可选项，已按取消处理）`);
+					this.pi.respondUi(req.id, { cancelled: true });
+					return;
+				}
+				const card = confirmCard({
+					title: "❓ 需要你选一个",
+					body,
+					buttons: options.map((option, index) => ({
+						label: truncate(option, 20) || `选项 ${index + 1}`,
+						type: index === 0 ? "primary" : "default",
+						value: { k: "ui", id: req.id, v: option },
+					})),
+					footer: timeoutMs ? `${Math.round(timeoutMs / 1000)} 秒内不选按取消处理；也可以回数字` : "也可以回数字",
+				});
+				const sent = await this.channel.send(chatId, { card }, { replyInThread: true });
+				this.trackPending({
+					id: req.id,
+					kind: "select",
+					chatId,
+					messageId: sent.messageId,
+					title: "❓ 需要你选一个",
+					body,
+					options: req.options ?? [],
+					createdAt: Date.now(),
+					timer: this.expiry(req),
+				});
+				return;
+			}
+
+			if (req.method === "input" || req.method === "editor") {
+				const extra = req.method === "input" && req.placeholder ? `\n示例：${req.placeholder}` : "";
+				await this.sendText(chatId, `⌨️ ${title}${extra}\n\n直接回一条文字就行。`);
+				this.trackPending({
+					id: req.id,
+					kind: "text",
+					chatId,
+					title,
+					body: title,
+					createdAt: Date.now(),
+					timer: this.expiry(req),
+				});
+				return;
+			}
+
+			// 理论上不会到这里（dialog 已穷举）
+			log.debug(`[ui] 忽略 ${req.method}`);
+		} catch (error) {
+			log.error(`[ui] 处理 ${req.method} 失败: ${errText(error)}`);
+			this.pi.respondUi(req.id, { cancelled: true });
+		}
+	}
+
+	private expiry(req: UiRequest): NodeJS.Timeout | undefined {
+		const timeoutMs = typeof req.timeout === "number" && req.timeout > 0 ? req.timeout : undefined;
+		if (!timeoutMs) return undefined;
+		const timer = setTimeout(() => this.pendingUi.delete(req.id), timeoutMs + UI_SAFETY_MS);
+		timer.unref?.();
+		return timer;
+	}
+
+	private trackPending(pending: PendingUi): void {
+		this.pendingUi.set(pending.id, pending);
+	}
+
+	private tryResolvePendingText(msg: NormalizedMessage, text: string): boolean {
+		for (const [id, pending] of this.pendingUi) {
+			if (pending.chatId !== msg.chatId) continue;
+			const lower = text.toLowerCase();
+
+			if (pending.kind === "text") {
+				this.resolvePending(id, pending, undefined, { value: text }, `已输入：${truncate(text, 80)}`);
+				return true;
+			}
+
+			if (pending.kind === "confirm") {
+				if (/^(y|yes|允许|同意|确认|ok|allow|1)$/i.test(lower)) {
+					this.resolvePending(id, pending, undefined, { confirmed: true }, "✅ 允许");
+					return true;
+				}
+				if (/^(n|no|拒绝|不许|取消|deny|2)$/i.test(lower)) {
+					this.resolvePending(id, pending, undefined, { confirmed: false }, "⛔ 拒绝");
+					return true;
+				}
+				continue;
+			}
+
+			const options = pending.options ?? [];
+			const numeric = Number(text.replace(/[.、)\s]/g, ""));
+			if (Number.isInteger(numeric) && numeric >= 1 && numeric <= options.length) {
+				const choice = options[numeric - 1]!;
+				this.resolvePending(id, pending, undefined, { value: choice }, `已选择：${choice}`);
+				return true;
+			}
+			const hit = options.find((option) => option.toLowerCase() === lower || lower.includes(option.toLowerCase()));
+			if (hit) {
+				this.resolvePending(id, pending, undefined, { value: hit }, `已选择：${hit}`);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private resolvePending(
+		id: string,
+		pending: PendingUi,
+		_card: undefined,
+		payload: Record<string, unknown>,
+		decision: string,
+	): void {
+		if (pending.timer) clearTimeout(pending.timer);
+		this.pendingUi.delete(id);
+		this.pi.respondUi(id, payload);
+		if (pending.messageId) {
+			const denied = decision.includes("拒绝") || decision.includes("取消");
+			void this.channel
+				.updateCard(
+					pending.messageId,
+					decidedCard({
+						title: pending.title,
+						body: pending.body,
+						decision,
+						template: denied ? "red" : "green",
+					}),
+				)
+				.catch((error) => log.warn(`[ui] 更新卡片失败: ${errText(error)}`));
+		}
+	}
+
+	private async onCardAction(evt: CardActionEvent): Promise<void> {
+		if (!this.isOwner(evt.operator.openId)) {
+			log.warn(`[ui] 非白名单用户 ${evt.operator.openId} 点了卡片，已忽略`);
+			return;
+		}
+		const value = evt.action.value as { k?: string; id?: string; v?: unknown } | undefined;
+		if (!value || value.k !== "ui" || !value.id) return;
+
+		const pending = this.pendingUi.get(value.id);
+		if (!pending) {
+			await this.channel
+				.updateCard(
+					evt.messageId,
+					decidedCard({
+						title: "⏰ 请求已过期",
+						body: "这条确认已经超时或处理过了。",
+						decision: "未处理",
+						template: "grey",
+					}),
+				)
+				.catch(() => undefined);
+			return;
+		}
+
+		if (pending.kind === "confirm") {
+			this.resolvePending(pending.id, pending, undefined, { confirmed: value.v === true }, value.v === true ? "✅ 允许" : "⛔ 拒绝");
+			return;
+		}
+		if (pending.kind === "select") {
+			const choice = String(value.v ?? "");
+			this.resolvePending(pending.id, pending, undefined, { value: choice }, `已选择：${choice}`);
+			return;
+		}
+		// 文本输入类：卡片不应该出现按钮
+		this.resolvePending(pending.id, pending, undefined, { cancelled: true }, "已取消");
+	}
+
+	// ── 发送辅助 ────────────────────────────────────────────
+
+	private async replyAndGetId(msg: NormalizedMessage, text: string): Promise<string | undefined> {
+		try {
+			const res = await this.channel.send(msg.chatId, { text }, { replyTo: msg.messageId, replyInThread: true });
+			return res.messageId;
+		} catch (error) {
+			log.warn(`[feishu] 回执发送失败: ${errText(error)}`);
+			return undefined;
+		}
+	}
+
+	private async sendText(chatId: string, text: string): Promise<void> {
+		try {
+			await this.channel.send(chatId, { text });
+		} catch (error) {
+			log.warn(`[feishu] 发送文本失败: ${errText(error)}`);
+		}
+	}
+
+	private async sendMarkdown(msg: NormalizedMessage, markdown: string): Promise<void> {
+		try {
+			await this.channel.send(msg.chatId, { markdown }, { replyTo: msg.messageId, replyInThread: true });
+		} catch (error) {
+			log.warn(`[feishu] 发送结果失败: ${errText(error)}`);
+		}
+	}
+
+	/** Progress 用：编辑回执消息（text 类型才能原地改）。 */
+	async editText(messageId: string, text: string): Promise<void> {
+		try {
+			await this.channel.editMessage(messageId, text);
+		} catch (error) {
+			log.debug(`[feishu] 编辑进度失败: ${errText(error)}`);
+		}
+	}
+}
+
+/** 域名配置：feishu/lark 用 SDK 枚举，其它当作完整 base URL。 */
+function resolveDomain(domain: string): Domain | string {
+	const lowered = domain.trim().toLowerCase();
+	if (lowered === "feishu") return Domain.Feishu;
+	if (lowered === "lark") return Domain.Lark;
+	return domain.trim();
+}
+
+/** 把一轮 Agent 执行过程渲染成一条会原地刷新的进度文本。 */
+class Progress {
+	private readonly startedAt = Date.now();
+	private readonly activities: ToolActivity[] = [];
+	private tail = "";
+	private notices: string[] = [];
+	private timer: NodeJS.Timeout;
+	private lastBody = "";
+
+	constructor(
+		private readonly bridge: Bridge,
+		private readonly messageId: string | undefined,
+	) {
+		this.timer = setInterval(() => void this.flush(), PROGRESS_INTERVAL_MS);
+		this.timer.unref?.();
+	}
+
+	onDelta(delta: string): void {
+		this.tail = `${this.tail}${delta}`.slice(-500);
+	}
+
+	onToolStart(activity: ToolActivity): void {
+		this.activities.push(activity);
+		if (this.activities.length > 12) this.activities.shift();
+		this.tail = "";
+	}
+
+	onToolEnd(_toolName: string, isError: boolean): void {
+		if (isError) this.notices.push("上一步工具报错");
+	}
+
+	onNotice(text: string): void {
+		this.notices.push(text);
+		if (this.notices.length > 4) this.notices.shift();
+	}
+
+	render(): string {
+		const seconds = Math.round((Date.now() - this.startedAt) / 1000);
+		const lines = [`⏳ 处理中 · ${seconds}s · ${this.activities.length} 步`];
+		for (const activity of this.activities.slice(-3)) {
+			lines.push(`🔧 ${activity.toolName}: ${truncate(activity.summary, 90)}`);
+		}
+		const notice = this.notices.at(-1);
+		if (notice) lines.push(`⚠️ ${truncate(notice, 120)}`);
+		if (this.tail.trim()) lines.push(`💬 …${this.tail.trim().slice(-400)}`);
+		return lines.join("\n");
+	}
+
+	async flush(): Promise<void> {
+		if (!this.messageId) return;
+		const body = this.render();
+		if (body === this.lastBody) return;
+		this.lastBody = body;
+		await this.bridge.editText(this.messageId, body);
+	}
+
+	stop(): void {
+		clearInterval(this.timer);
+	}
+
+	async finish(summary: string): Promise<void> {
+		this.stop();
+		if (!this.messageId) return;
+		await this.bridge.editText(this.messageId, summary);
+	}
+}

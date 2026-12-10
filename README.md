@@ -1,0 +1,108 @@
+# feishu-agent
+
+飞书（自建应用机器人）→ 本地 Pi 编码助手的桥接。给机器人发消息，就能让这台机器上的 `pi` 读文件、跑命令、改代码，结果回在飞书里。
+
+- 传输：飞书**长连接（WebSocket）** —— 不用公网 IP、不用内网穿透。
+- 执行：`pi --mode rpc` 子进程（JSONL 协议，见 `pi` 的 `docs/rpc.md`）。
+- 安全：open_id 白名单 + 危险命令/目录外写入的**确认卡片**，超时按拒绝处理。
+
+## 架构
+
+```
+飞书 App ──WS──> src/index.ts
+                    ├── bridge.ts   消息路由 / 串行队列 / 进度回执 / 卡片交互
+                    ├── pi.ts       pi --mode rpc 子进程（崩溃自动重启）
+                    └── cards.ts    交互卡片 + 文本切分
+                            │
+                            └── pi-extension/guard.ts  危险操作确认（ctx.ui → 飞书卡片）
+```
+
+一轮任务的数据流：飞书消息 → 白名单校验 → 回一条「⏳ 收到」→ `prompt` → 边跑边原地刷新进度（工具步骤 + 输出尾巴）→ `agent_settled` → 结果用 markdown 消息回复（超长自动切分，代码块不切断）。
+
+## 一、飞书后台配置
+
+在 [开发者后台](https://open.feishu.cn/app) 打开你的自建应用：
+
+1. **添加应用能力** → 开启「机器人」。
+2. **权限管理**（至少）：
+   - `im:message`（读取与发送单聊/群聊消息）
+   - `im:message:send_as_bot`（以应用身份发消息）
+   - 如果发图片/文件再加 `im:resource`
+3. **事件订阅** → 接收方式选「**使用长连接接收事件**」，然后添加：
+   - `im.message.receive_v1`（接收消息）
+   - `im.chat.member.bot.added_v1`（机器人被拉进群，可选）
+4. **事件订阅 → 回调订阅**里加 `card.action.trigger`（卡片按钮点击）。
+   > 平台若不允许把它配到长连接上，卡片按钮不会生效，但**文字回「允许」/「拒绝」仍然可用**（桥接两种都支持）。
+5. **凭证与基础信息** 里抄下 `App ID` / `App Secret`。
+6. **版本管理与发布** → 创建版本 → 申请发布（管理员审批）→ 用同租户账号把机器人加到单聊/群。
+
+`open_id` 怎么拿：给机器人发一条消息，看 `feishu-agent` 日志里「非白名单用户 xxx」那条记录，把 `xxx` 填进 `.env` 的 `OWNER_OPEN_IDS`。
+
+## 二、本机配置
+
+```bash
+cd ~/Development/feishu-agent
+cp .env.example .env && chmod 600 .env
+$EDITOR .env          # 填 FEISHU_APP_ID / FEISHU_APP_SECRET / OWNER_OPEN_IDS
+npm install           # 已装过就跳过
+npm run typecheck
+npm start             # 前台跑一次，确认连得上再交给 systemd
+```
+
+`.env` 里比较重要的几项：
+
+| 变量 | 说明 |
+|---|---|
+| `OWNER_OPEN_IDS` | 谁能指挥 Agent（逗号分隔）。**不填会拒绝启动**，避免把机器交给所有人 |
+| `FEISHU_GROUP_ALLOWLIST` | 允许的群 `chat_id`，留空＝任意群只要 @ 机器人就响应 |
+| `AGENT_CWD` | Agent 干活的工作目录，默认 `~/Development` |
+| `AGENT_SESSION_DIR` | RPC 会话目录，默认 `~/.local/state/feishu-agent/sessions`（重启不丢上下文） |
+| `AGENT_MODEL` | 可选，钉死模型；不填用 pi 自己的默认模型 |
+| `GUARD_TIMEOUT_SEC` | 确认超时秒数（默认 300，超时按拒绝） |
+| `GUARD_ALLOW_ROOTS` | 允许写文件的根目录（冒号分隔，默认 `AGENT_CWD`） |
+
+> 变量统一用 `AGENT_*` 前缀，**不要**用 `PI_*`：那是 `pi` 自己注入给子进程的名字（`PI_MODEL`、`PI_SESSION_FILE`…），撞上会导致子进程抢当前会话。桥接在 spawn 时也会主动剥掉继承来的 `PI_*`。
+
+## 三、跑成常驻服务
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp systemd/feishu-agent.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now feishu-agent.service
+loginctl enable-linger pengchang        # 没登录也保持运行
+systemctl --user status feishu-agent.service
+journalctl --user -u feishu-agent -f
+```
+
+## 四、怎么用
+
+| 操作 | 效果 |
+|---|---|
+| 直接发消息 | 给 Agent 下任务 |
+| `/help` | 用法 |
+| `/status` | 模型、是否在跑、排队数、会话文件 |
+| `/stop` | 中止当前任务 |
+| `/reset` | 清空上下文，开新会话 |
+| 危险命令弹卡片 | 点「允许 / 本会话一直允许这一类 / 拒绝」，或直接回 `允许` / `拒绝` / 数字 |
+| Agent 要一段文本输入 | 直接回一条文字即可 |
+
+确认卡片对应 `pi-extension/guard.ts` 里的规则：`rm -r/-f`、`sudo`、关机重启、`systemctl/service`、`dd/mkfs/fdisk`、`chmod -R/777`、`git push --force`/`reset --hard`、容器 `rm/prune`、`curl|sh`、`npm publish`、`DROP/TRUNCATE`、写 `/etc` 等系统路径、`kill -9`。`write`/`edit` 写到 `GUARD_ALLOW_ROOTS` 之外也会问。
+
+## 五、安全边界（务必知道）
+
+- **这是给 owner 的遥控器，不是多租户服务**：白名单外的消息全部静默丢弃（含卡片点击）。
+- **确认 ≠ 沙箱**：guard 只按命令文本匹配，绕过去的写法（脚本文件里藏 `rm -rf`、拼接字符串）匹配不到。真要紧的隔离得靠单独用户/容器/VM。
+- `pi` 以 `pengchang` 身份跑，能碰 `pengchang` 能碰的一切；`AGENT_CWD` 只影响工具默认目录，不限制访问范围。
+- 飞书侧 App Secret 等价于机器人身份，泄露就换新的。
+
+## 六、排错
+
+| 现象 | 排查 |
+|---|---|
+| 启动就退出 | 看 `journalctl --user -u feishu-agent`；常见是 `.env` 缺项或 App ID/Secret 错 |
+| 日志「非白名单用户」 | 把日志里的 open_id 加到 `OWNER_OPEN_IDS` 后重启 |
+| 群里 @ 没反应 | 群 `chat_id` 不在 `FEISHU_GROUP_ALLOWLIST`，或没 @ 到机器人 |
+| 卡片按钮点了没反应 | 后台没订阅 `card.action.trigger` 回调；先用文字「允许」 |
+| 任务一直「⏳ 收到」 | `pi` 子进程挂了会自动重启，`/status` 看状态；`journalctl` 里搜 `[pi]` |
+| 上下文串了 | `/reset`；或直接删 `AGENT_SESSION_DIR` 里的 `*.jsonl`（先停服务） |
