@@ -132,7 +132,10 @@ export class PiRpc extends EventEmitter {
 			child.stdout.on("data", (chunk: Buffer) => this.onStdout(chunk));
 			child.stderr.on("data", (chunk: Buffer) => {
 				const text = chunk.toString("utf8").trimEnd();
-				if (text) log.debug(`[pi:stderr] ${text}`);
+				if (!text) return;
+				// pi 的致命错误（网络/TLS/鉴权）只出现在 stderr，info 级别也得能看见
+				if (/\b(error|failed|unable to|refused|ECONN|UNABLE_TO)\b/i.test(text)) log.warn(`[pi:stderr] ${text}`);
+				else log.debug(`[pi:stderr] ${text}`);
 			});
 			child.on("error", (error) => {
 				log.error(`[pi] spawn 失败: ${errText(error)}`);

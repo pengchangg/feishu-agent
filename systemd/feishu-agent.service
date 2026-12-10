@@ -9,6 +9,8 @@ Type=simple
 WorkingDirectory=/home/pengchang/Development/feishu-agent
 Environment=PATH=/home/pengchang/.pi/agent/bin:/usr/local/bin:/usr/bin:/bin
 Environment=NODE_ENV=production
+# 网关 llm.homelab.com 用的是 Caddy 内部 CA，systemd 环境不会自动继承终端里的这个变量
+Environment=NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/caddy-local-authority-2026-ecc-root.crt
 ExecStart=/home/pengchang/Development/feishu-agent/node_modules/.bin/tsx /home/pengchang/Development/feishu-agent/src/index.ts
 Restart=always
 RestartSec=5
