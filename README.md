@@ -36,14 +36,14 @@
 5. **凭证与基础信息** 里抄下 `App ID` / `App Secret`。
 6. **版本管理与发布** → 创建版本 → 申请发布（管理员审批）→ 用同租户账号把机器人加到单聊/群。
 
-`open_id` 怎么拿：给机器人发一条消息，看 `feishu-agent` 日志里「非白名单用户 xxx」那条记录，把 `xxx` 填进 `.env` 的 `OWNER_OPEN_IDS`。
+`open_id` 怎么拿：`OWNER_OPEN_IDS` 先留空启动，桥接会进「首次配置模式」——给它发一条消息，它会直接回你的 `open_id`（不执行任何任务）；把那个值填进 `.env` 的 `OWNER_OPEN_IDS` 再重启。
 
 ## 二、本机配置
 
 ```bash
 cd ~/Development/feishu-agent
 cp .env.example .env && chmod 600 .env
-$EDITOR .env          # 填 FEISHU_APP_ID / FEISHU_APP_SECRET / OWNER_OPEN_IDS
+$EDITOR .env          # 填 FEISHU_APP_ID / FEISHU_APP_SECRET（OWNER_OPEN_IDS 可先空，见下面 open_id 用法）
 npm install           # 已装过就跳过
 npm run typecheck
 npm start             # 前台跑一次，确认连得上再交给 systemd
@@ -53,7 +53,7 @@ npm start             # 前台跑一次，确认连得上再交给 systemd
 
 | 变量 | 说明 |
 |---|---|
-| `OWNER_OPEN_IDS` | 谁能指挥 Agent（逗号分隔）。**不填会拒绝启动**，避免把机器交给所有人 |
+| `OWNER_OPEN_IDS` | 谁能指挥 Agent（逗号分隔）。留空＝**首次配置模式**：只回发送者的 open_id，不执行任何任务；填好后重启才干活 |
 | `FEISHU_GROUP_ALLOWLIST` | 允许的群 `chat_id`，留空＝任意群只要 @ 机器人就响应 |
 | `AGENT_CWD` | Agent 干活的工作目录，默认 `~/Development/hmelab`（记忆库）：`AGENTS.md`、`MEMORY.md`、`memory/` 和 `.agents/skills` 直接成为上下文 |
 | `AGENT_SESSION_DIR` | 会话文件落盘位置，默认 `~/.local/state/feishu-agent/sessions`（只用于翻查；重启／崩溃后开新会话，不续聊） |

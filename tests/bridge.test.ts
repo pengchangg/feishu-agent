@@ -312,3 +312,23 @@ test("pi 进程挂了会通知当前对话", async () => {
 	await tick(80);
 	assert.ok(channel.texts().some((t) => /异常退出/.test(t)));
 });
+
+test("首次配置模式：白名单为空时只回 open_id，不执行任务", async () => {
+	const cfg = {
+		...OWNER_CFG,
+		probeMode: true,
+		feishu: { ...OWNER_CFG.feishu, ownerOpenIds: [] },
+	} as unknown as Config;
+	const channel = new FakeChannel();
+	const pi = new FakePi();
+	const bridge = new Bridge(cfg, pi, channel);
+	await bridge.start();
+
+	channel.emit("message", message("帮我删库", "ou_newbie"));
+	await tick();
+
+	assert.equal(pi.runs.length, 0, "探测模式绝不执行任务");
+	const reply = channel.texts().join("\n");
+	assert.match(reply, /ou_newbie/, "应把 open_id 回给发送者");
+	assert.match(reply, /OWNER_OPEN_IDS/);
+});

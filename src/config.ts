@@ -50,15 +50,17 @@ function list(name: string): string[] {
 }
 
 const ownerOpenIds = list("OWNER_OPEN_IDS");
-if (ownerOpenIds.length === 0) {
-	console.error("[config] OWNER_OPEN_IDS 不能为空：不给白名单等于把机器交给所有人");
-	process.exit(1);
+/** 白名单为空时进入「首次配置模式」：只回复发送者的 open_id，不执行任何任务。 */
+const probeMode = ownerOpenIds.length === 0;
+if (probeMode) {
+	console.warn("[config] OWNER_OPEN_IDS 为空：进入首次配置模式（只回 open_id，不执行任务）");
 }
 
 const piCwd = optional("AGENT_CWD") ?? path.join(os.homedir(), "Development");
 
 export const config = {
 	envFile,
+	probeMode,
 	feishu: {
 		appId: required("FEISHU_APP_ID"),
 		appSecret: required("FEISHU_APP_SECRET"),

@@ -56,8 +56,9 @@ export function createFeishuChannel(cfg: Config): LarkLike {
 		loggerLevel: LoggerLevel.info,
 		transport: "websocket",
 		policy: {
-			dmMode: "allowlist",
-			dmAllowlist: [...cfg.feishu.ownerOpenIds],
+			// 白名单为空时用 open，否则消息根本到不了我们手里（也就发现不了 open_id）
+			dmMode: cfg.probeMode ? "open" : "allowlist",
+			dmAllowlist: cfg.probeMode ? undefined : [...cfg.feishu.ownerOpenIds],
 			groupAllowlist: cfg.feishu.groupAllowlist.length > 0 ? [...cfg.feishu.groupAllowlist] : undefined,
 			requireMention: true,
 			respondToMentionAll: false,
@@ -93,6 +94,9 @@ export class Bridge {
 		const bot = this.channel.botIdentity;
 		log.info(`[feishu] 长连接已建立${bot ? `，机器人：${bot.name}（${bot.openId}）` : ""}`);
 		log.info(`[feishu] 白名单 open_id：${this.cfg.feishu.ownerOpenIds.join(", ")}`);
+		if (this.cfg.probeMode) {
+			log.warn("[feishu] 首次配置模式：给机器人发条消息，它会回复你的 open_id；不会执行任何任务");
+		}
 		log.info(`[agent] cwd=${this.cfg.pi.cwd} 会话目录=${this.cfg.pi.sessionDir}`);
 	}
 
@@ -132,6 +136,10 @@ export class Bridge {
 	// ── 入站消息 ────────────────────────────────────────────
 
 	private async onMessage(msg: NormalizedMessage): Promise<void> {
+		if (this.cfg.probeMode) {
+			await this.handleProbe(msg);
+			return;
+		}
 		if (!this.isOwner(msg.senderId)) {
 			log.warn(`[feishu] 非白名单用户 ${msg.senderId} 发来消息，已忽略`);
 			return;
@@ -147,6 +155,23 @@ export class Bridge {
 			return;
 		}
 		this.enqueue(msg, text);
+	}
+
+	/** 首次配置模式：不管谁发消息，只回 open_id，不执行任何任务。 */
+	private async handleProbe(msg: NormalizedMessage): Promise<void> {
+		const openId = msg.senderId ?? "未知";
+		log.warn(`[feishu] 探测到 open_id=${openId}（chat=${msg.chatId}），已拒绝执行`);
+		await this.sendText(
+			msg.chatId,
+			[
+				`你的 open_id：${openId}`,
+				"",
+				"把它填进 ~/Development/feishu-agent/.env 的 OWNER_OPEN_IDS，然后重启服务：",
+				"systemctl --user restart feishu-agent   # 或重跑 npm start",
+				"",
+				"（现在是首次配置模式，不会执行任何任务）",
+			].join("\n"),
+		);
 	}
 
 	private enqueue(msg: NormalizedMessage, text: string): void {
