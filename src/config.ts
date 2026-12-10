@@ -79,6 +79,15 @@ export const config = {
 		guardTimeoutSec: Number(optional("GUARD_TIMEOUT_SEC") ?? 300),
 		guardAllowRoots: (optional("GUARD_ALLOW_ROOTS") ?? piCwd).split(":").filter(Boolean),
 	},
+	poll: {
+		/** 补漏轮询间隔；设 0 关掉（飞书事件偶尔不推，关掉就只剩事件路径）。 */
+		intervalMs: Number(optional("FEISHU_POLL_MS") ?? 15000),
+		/** 要轮询的会话记录，落盘后重启还记得。 */
+		stateFile:
+			optional("FEISHU_CHATS_FILE") ?? path.join(os.homedir(), ".local/state/feishu-agent/chats.json"),
+		/** 预置会话：`oc_xxx` 或 `oc_xxx:p2p` / `oc_xxx:group`，逗号分隔。 */
+		seed: list("FEISHU_POLL_CHATS"),
+	},
 	logLevel: (optional("LOG_LEVEL") ?? "info") as "debug" | "info" | "warn" | "error",
 } as const;
 

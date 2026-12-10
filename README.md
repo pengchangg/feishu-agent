@@ -11,6 +11,7 @@
 ```
 飞书 App ──WS──> src/index.ts
                     ├── bridge.ts   消息路由 / 串行队列 / 进度回执 / 卡片交互
+                    ├── poll.ts     补漏轮询（事件没送到时用 HTTP 拉消息列表兜底）
                     ├── pi.ts       pi --mode rpc 子进程（崩溃自动重启；重启后是新会话）
                     └── cards.ts    交互卡片 + 文本切分
                             │
@@ -18,6 +19,12 @@
 ```
 
 一轮任务的数据流：飞书消息 → 白名单校验 → 回一条「⏳ 收到」→ `prompt` → 边跑边原地刷新进度（工具步骤 + 输出尾巴）→ `agent_settled` → 结果用 markdown 消息回复（超长自动切分，代码块不切断）。
+
+### 为什么要补漏轮询
+
+飞书的事件推送**不是 100% 可靠**。2026-12-10 实测：长连接全程没断、SDK 没丢（没有 stale/duplicate 日志）、journald 没抑制，但在私聊里连发 10 条，本机只收到 3 条 ws 帧 —— 有些 `im.message.receive_v1` 压根没被推过来，表现就是「聊天框没反应」。
+
+所以桥接除了收事件，还会每 `FEISHU_POLL_MS`（默认 15s）用 `im.v1.message.list` 拉一次最近消息，把「创建时间在基线之后、但事件没送到」的用户消息补进来，走完全一样的处理流程。去重靠 message_id，事件送过的不会再跑一遍。日志里搜 `[poll] 补收到` 就能知道飞书丢了几条。
 
 ## 一、飞书后台配置
 
@@ -60,6 +67,9 @@ npm start             # 前台跑一次，确认连得上再交给 systemd
 | `AGENT_MODEL` | 钉死模型，`provider/id` 写法，默认 `homelab/deepseek-flash`；不填用 pi 自己的默认模型 |
 | `GUARD_TIMEOUT_SEC` | 确认超时秒数（默认 300，超时按拒绝） |
 | `GUARD_ALLOW_ROOTS` | 允许直接写、不用确认的根目录（冒号分隔，默认跟随 `AGENT_CWD`；这里默认放宽到整个 `~/Development`） |
+| `FEISHU_POLL_MS` | 补漏轮询间隔（毫秒，默认 15000；设 `0` 关掉，就只剩事件推送） |
+| `FEISHU_POLL_CHATS` | 预置要轮询的会话：`chat_id:p2p` / `chat_id:group`，逗号分隔。事件送来过的会话会自动记住（落盘在 `~/.local/state/feishu-agent/chats.json`） |
+| `FEISHU_SDK_LOG` | 设成 `debug` 能看到 SDK 的 ws 收帧、`safety: drop ...` 等原始日志（排错用，平时别开） |
 
 > 变量统一用 `AGENT_*` 前缀，**不要**用 `PI_*`：那是 `pi` 自己注入给子进程的名字（`PI_MODEL`、`PI_SESSION_FILE`…），撞上会导致子进程抢当前会话。桥接在 spawn 时也会主动剥掉继承来的 `PI_*`。
 
@@ -110,7 +120,7 @@ journalctl --user -u feishu-agent -f
 
 ```bash
 npm run typecheck          # tsc --noEmit
-npm test                   # 29 条：guard 规则、卡片结构、Bridge 全流程（假 channel + 假 pi）
+npm test                   # 37 条：guard 规则、卡片结构、补漏轮询、Bridge 全流程（假 channel + 假 pi）
 ```
 
 `tests/bridge.test.ts` 用假 channel/假 pi 跑完了白名单、排队、命令分支、确认卡片、文字兜底、进程崩溃通知；真正连飞书只需要填 `.env` 后 `npm start` 验证一次。
@@ -126,6 +136,8 @@ npm test                   # 29 条：guard 规则、卡片结构、Bridge 全�
 | 确认卡片压根没出现 | 卡片跟着你说话的位置走：主会话问就看主会话，话题里问就看那个话题。`journalctl` 里搜 `[ui] 已发` 能确认卡片到底发没发出去；`journalctl` 里搜 `[ui] 已发`。日志写 `没有活动对话，自动拒绝` 说明那条 ui 请求到达时桥接没在跑任务（多半是进程刚重启/双开） |
 | 回执卡在「⏳ 处理中」不动 | 老版本 bug（收尾时在飞的那次编辑会重新排期）已在 `5f4b74b` 之后修掉；升级后 `systemctl --user restart feishu-agent` 即可 |
 | 任务一直「⏳ 收到」 | `pi` 子进程挂了会自动重启，`/status` 看状态；`journalctl` 里搜 `[pi]` |
+| 消息发出去了但完全没反应 | 先看 `journalctl` 有没有 `[feishu] 收到消息`。**有就是发送侧问题，没有就是事件没到本机**：`[poll] 补收到 N 条：事件没送到本机` 说明飞书漏推了（轮询已经兜住，最多慢 15s）；完全没有这行就先 `FEISHU_SDK_LOG=debug` 看有没有 ws 帧 |
+| `[poll] 没有读取会话 … 权限（code 230027` | 应用缺读消息的权限：群里要 `im:message.group_msg`，去开发者后台「权限管理」加上并重新发版；暂时用不到就把那个群从 `FEISHU_POLL_CHATS` 里删掉 |
 | 崩溃后 Agent 不记得刚才聊了什么 | 正常：重启就是新会话，重发任务；只有进程不倒时才连续 |
 | `/stop` 之后下一条很慢 | 被中止那轮的工具进程（比如 `sleep`）还在跑，`pi` 会等它退完才接新任务 |
 | 上下文串了 | `/reset`；或直接删 `AGENT_SESSION_DIR` 里的 `*.jsonl`（先停服务） |

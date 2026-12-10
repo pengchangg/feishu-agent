@@ -8,6 +8,7 @@ import {
 import type { Config } from "./config.js";
 import { codeBlock, confirmCard, decidedCard } from "./cards.js";
 import { errText, log } from "./log.js";
+import { ChatPoller, ChatRegistry, type ChatKind, type ListedMessage } from "./poll.js";
 import { truncate, type PiLike, type ToolActivity, type UiRequest } from "./pi.js";
 
 /** Bridge 用到的 channel 能力（抽出来是为了能拿假 channel 跑测试）。 */
@@ -19,6 +20,8 @@ export interface LarkLike {
 	connect(): Promise<void>;
 	disconnect(): Promise<void>;
 	botIdentity?: { name?: string; openId?: string };
+	/** SDK 的 HTTP client，补漏轮询用（假 channel 里没有）。 */
+	rawClient?: any;
 }
 
 type PendingKind = "confirm" | "select" | "text";
@@ -76,7 +79,8 @@ export function createFeishuChannel(cfg: Config): LarkLike {
 		appId: cfg.feishu.appId,
 		appSecret: cfg.feishu.appSecret,
 		domain: resolveDomain(cfg.feishu.domain),
-		loggerLevel: LoggerLevel.info,
+		// FEISHU_SDK_LOG=debug 能看到 ws 收帧 / safety 丢消息的原始原因
+		loggerLevel: process.env.FEISHU_SDK_LOG?.toLowerCase() === "debug" ? LoggerLevel.debug : LoggerLevel.info,
 		transport: "websocket",
 		policy: {
 			// 白名单为空时用 open，否则消息根本到不了我们手里（也就发现不了 open_id）
@@ -105,6 +109,12 @@ export class Bridge {
 	private activeChatId?: string;
 	/** 本轮对话的回复锚点，卡片/提示都按它落位。 */
 	private activeAnchor?: ReplyAnchor;
+	/** 事件路径已经处理过的消息（补漏轮询要跳过它们）。 */
+	private readonly eventIds = new IdRing();
+	/** 轮询补回来的消息（事件要是迟到，就跳过重复的）。 */
+	private readonly polledIds = new IdRing();
+	private readonly chats: ChatRegistry;
+	private readonly poller?: ChatPoller;
 
 	constructor(
 		private readonly cfg: Config,
@@ -114,6 +124,24 @@ export class Bridge {
 	) {
 		this.channel = channel ?? createFeishuChannel(cfg);
 		this.progressIntervalMs = opts.progressIntervalMs ?? PROGRESS_INTERVAL_MS;
+		this.chats = new ChatRegistry(cfg.poll?.stateFile ?? "");
+		for (const entry of cfg.poll?.seed ?? []) {
+			const [chatId, kind] = entry.split(":");
+			if (chatId) this.chats.note(chatId, kind === "p2p" ? "p2p" : "group");
+		}
+		const pollIntervalMs = cfg.poll?.intervalMs ?? 0;
+		if (pollIntervalMs > 0 && !cfg.probeMode) {
+			this.poller = new ChatPoller({
+				intervalMs: pollIntervalMs,
+				listRecent: (chatId, pageSize) => this.listRecent(chatId, pageSize),
+				deliver: (msg) => this.ingestPolled(msg),
+				chats: () => this.chats.all(),
+				botIds: () => this.botIds(),
+			});
+			log.info(
+				`[poll] 补漏轮询已启用：每 ${Math.round(pollIntervalMs / 1000)}s 拉一次，已知会话 ${this.chats.size()} 个`,
+			);
+		}
 	}
 
 	async start(): Promise<void> {
@@ -126,9 +154,11 @@ export class Bridge {
 			log.warn("[feishu] 首次配置模式：给机器人发条消息，它会回复你的 open_id；不会执行任何任务");
 		}
 		log.info(`[agent] cwd=${this.cfg.pi.cwd} 会话目录=${this.cfg.pi.sessionDir}`);
+		this.poller?.start();
 	}
 
 	async stop(): Promise<void> {
+		this.poller?.stop();
 		for (const [, pending] of this.pendingUi) clearTimeout(pending.timer);
 		this.pendingUi.clear();
 		try {
@@ -139,9 +169,15 @@ export class Bridge {
 	}
 
 	private registerHandlers(): void {
-		this.channel.on("message", (msg) => this.onMessage(msg));
-		this.channel.on("cardAction", (evt) => this.onCardAction(evt));
-		this.channel.on("reject", (evt) => log.debug(`[feishu] 忽略消息 ${evt.messageId}（${evt.reason}）`));
+		// 入站一律落日志：飞书不吭声时，靠它区分「事件没到」和「到了但没处理」。
+		this.channel.on("message", (msg) => {
+			void this.onMessage(msg).catch((error) => log.error(`[feishu] 处理消息异常: ${errText(error)}`));
+		});
+		this.channel.on("cardAction", (evt) => {
+			void this.onCardAction(evt).catch((error) => log.error(`[feishu] 处理卡片点击异常: ${errText(error)}`));
+		});
+		// SDK 自己的策略拦截（没 @ 机器人、白名单外、私聊关闭）也得能看见
+		this.channel.on("reject", (evt) => log.warn(`[feishu] 消息 ${evt.messageId} 被策略拦下：${evt.reason}`));
 		this.channel.on("botAdded", (evt) => {
 			void this.channel
 				.send(evt.chatId, { markdown: "👋 我是本地 Pi Agent 的飞书入口。发消息给我就能下任务，发 `/help` 看用法。" })
@@ -161,9 +197,58 @@ export class Bridge {
 		return !!openId && this.cfg.feishu.ownerOpenIds.includes(openId);
 	}
 
+	/** 机器人自己的各种 id（open_id 和 app_id 都算），轮询时用来过滤自己发的消息。 */
+	private botIds(): string[] {
+		const ids = new Set<string>();
+		const openId = this.channel.botIdentity?.openId;
+		if (openId) ids.add(openId);
+		if (this.cfg.feishu.appId) ids.add(this.cfg.feishu.appId);
+		return [...ids];
+	}
+
+	/** 补漏轮询拉到的消息从这里进；返回 false 表示已经处理过（事件送了或轮询处理过了）。 */
+	private ingestPolled(msg: NormalizedMessage): boolean {
+		if (this.eventIds.has(msg.messageId) || this.polledIds.has(msg.messageId)) return false;
+		this.polledIds.add(msg.messageId);
+		log.warn(`[poll] 补收消息 chat=${msg.chatId} msg=${msg.messageId}：${truncate(msg.content.trim(), 60) || "（空）"}`);
+		void this.handleIncoming(msg).catch((error) => log.error(`[poll] 处理补收消息异常: ${errText(error)}`));
+		return true;
+	}
+
+	/** 拉会话最近的消息（补漏轮询用）。 */
+	private async listRecent(chatId: string, pageSize: number): Promise<ListedMessage[]> {
+		const api = this.channel.rawClient?.im?.v1?.message?.list;
+		if (typeof api !== "function") throw new Error("channel 没有暴露 rawClient，无法补漏轮询");
+		const res = await api({
+			params: {
+				container_id_type: "chat",
+				container_id: chatId,
+				sort_type: "ByCreateTimeDesc",
+				page_size: pageSize,
+			},
+		});
+		return (res?.data?.items ?? []) as ListedMessage[];
+	}
+
 	// ── 入站消息 ────────────────────────────────────────────
 
 	private async onMessage(msg: NormalizedMessage): Promise<void> {
+		if (this.polledIds.has(msg.messageId)) {
+			log.debug(`[feishu] ${msg.messageId} 已经由补漏轮询处理过，跳过这条迟到的事件`);
+			return;
+		}
+		this.eventIds.add(msg.messageId);
+		await this.handleIncoming(msg);
+	}
+
+	/** 事件和补漏轮询共同的入口（去重已经在外面做完了）。 */
+	private async handleIncoming(msg: NormalizedMessage): Promise<void> {
+		this.chats.note(msg.chatId, msg.chatType === "p2p" ? "p2p" : "group");
+		log.info(
+			`[feishu] 收到消息 chat=${msg.chatId} msg=${msg.messageId} from=${msg.senderId}` +
+				`${msg.threadId ? ` thread=${msg.threadId}` : ""}${msg.rootId ? ` root=${msg.rootId}` : ""}` +
+				`：${truncate(msg.content.trim(), 60) || "（空）"}`,
+		);
 		if (this.cfg.probeMode) {
 			await this.handleProbe(msg);
 			return;
@@ -533,6 +618,7 @@ export class Bridge {
 	}
 
 	private async onCardAction(evt: CardActionEvent): Promise<void> {
+		log.info(`[ui] 收到卡片点击 msg=${evt.messageId} 来自=${evt.operator.openId}`);
 		if (!this.isOwner(evt.operator.openId)) {
 			log.warn(`[ui] 非白名单用户 ${evt.operator.openId} 点了卡片，已忽略`);
 			return;
@@ -617,6 +703,28 @@ export class Bridge {
 	/** 编辑额度用尽后的兜底：直接发一条新消息，而不是原地编辑。 */
 	async sendFallback(chatId: string, text: string, anchor?: ReplyAnchor): Promise<void> {
 		await this.sendText(chatId, text, anchor);
+	}
+}
+
+/** 记住最近处理过的消息 id（有上限，老的自动丢）。 */
+class IdRing {
+	private readonly ids = new Set<string>();
+	private readonly order: string[] = [];
+
+	constructor(private readonly max = 2000) {}
+
+	has(id: string): boolean {
+		return this.ids.has(id);
+	}
+
+	add(id: string): void {
+		if (!id || this.ids.has(id)) return;
+		this.ids.add(id);
+		this.order.push(id);
+		if (this.order.length > this.max) {
+			const old = this.order.shift();
+			if (old) this.ids.delete(old);
+		}
 	}
 }
 
