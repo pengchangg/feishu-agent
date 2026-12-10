@@ -103,6 +103,8 @@ export class Bridge {
 	private jobChain: Promise<void> = Promise.resolve();
 	private queueDepth = 0;
 	private activeChatId?: string;
+	/** 本轮对话的回复锚点，卡片/提示都按它落位。 */
+	private activeAnchor?: ReplyAnchor;
 
 	constructor(
 		private readonly cfg: Config,
@@ -172,7 +174,7 @@ export class Bridge {
 		}
 		const text = msg.content.trim();
 		if (!text) {
-			await this.sendText(msg.chatId, "（这条消息没有文字内容，v1 只处理文本）");
+			await this.replyText(msg, "（这条消息没有文字内容，v1 只处理文本）");
 			return;
 		}
 		if (this.tryResolvePendingText(msg, text)) return;
@@ -187,8 +189,8 @@ export class Bridge {
 	private async handleProbe(msg: NormalizedMessage): Promise<void> {
 		const openId = msg.senderId ?? "未知";
 		log.warn(`[feishu] 探测到 open_id=${openId}（chat=${msg.chatId}），已拒绝执行`);
-		await this.sendText(
-			msg.chatId,
+		await this.replyText(
+			msg,
 			[
 				`你的 open_id：${openId}`,
 				"",
@@ -211,12 +213,13 @@ export class Bridge {
 			.then(() => this.execute(msg, text, ack))
 			.catch((error) => {
 				log.error(`[agent] 任务异常: ${errText(error)}`);
-				void this.sendText(msg.chatId, `❌ 任务执行失败：${errText(error)}`);
+				void this.replyText(msg, `❌ 任务执行失败：${errText(error)}`);
 			})
 			.finally(() => {
 				this.queueDepth = Math.max(0, this.queueDepth - 1);
 				if (this.queueDepth === 0) {
 					this.activeChatId = undefined;
+					this.activeAnchor = undefined;
 				}
 			});
 	}
@@ -227,8 +230,9 @@ export class Bridge {
 		ackPromise: Promise<string | undefined>,
 	): Promise<void> {
 		const messageId = await ackPromise;
-		const progress = new Progress(this, messageId, msg.chatId, msg.messageId, this.progressIntervalMs);
+		const progress = new Progress(this, messageId, msg.chatId, anchorOf(msg), this.progressIntervalMs);
 		this.activeChatId = msg.chatId;
+		this.activeAnchor = anchorOf(msg);
 
 		let result;
 		try {
@@ -283,19 +287,19 @@ export class Bridge {
 				await this.pi.abort();
 				try {
 					await this.pi.newSession();
-					await this.sendText(msg.chatId, "🆕 新会话已开始，之前的上下文不再带过来。");
+					await this.replyText(msg, "🆕 新会话已开始，之前的上下文不再带过来。");
 				} catch (error) {
-					await this.sendText(msg.chatId, `❌ 重置失败：${errText(error)}`);
+					await this.replyText(msg, `❌ 重置失败：${errText(error)}`);
 				}
 				return;
 			}
 			case "/stop":
 			case "/abort": {
 				if (!this.pi.isBusy) {
-					await this.sendText(msg.chatId, "现在没有在跑的任务。");
+					await this.replyText(msg, "现在没有在跑的任务。");
 					return;
 				}
-				await this.sendText(msg.chatId, "🛑 正在中止…");
+				await this.replyText(msg, "🛑 正在中止…");
 				await this.pi.abort();
 				return;
 			}
@@ -305,8 +309,8 @@ export class Bridge {
 			}
 			case "/model": {
 				const wanted = rest.join(" ").trim();
-				await this.sendText(
-					msg.chatId,
+				await this.replyText(
+					msg,
 					wanted
 						? "模型切换暂时只能在 pi 配置里改（改完重启 feishu-agent.service）。"
 						: "模型由 pi 自身配置决定（`~/.pi/agent/settings.json`）。",
@@ -314,7 +318,7 @@ export class Bridge {
 				return;
 			}
 			default:
-				await this.sendText(msg.chatId, `未知命令 ${cmd}，发 /help 看用法。`);
+				await this.replyText(msg, `未知命令 ${cmd}，发 /help 看用法。`);
 		}
 	}
 
@@ -342,13 +346,14 @@ export class Bridge {
 	private async onUiRequest(req: UiRequest): Promise<void> {
 		const dialog = req.method === "confirm" || req.method === "select" || req.method === "input" || req.method === "editor";
 		const chatId = this.activeChatId;
-		// 卡片/提示一律平铺到会话主列表（message.create），不要 reply 进话题：
-		// 话题里的卡片得点进话题才看得见，实际表现就是「确认卡片没发出来」+ 任务卡住。
+		// 卡片/提示跟着本轮对话的位置走：用户在主会话问就平铺（否则藏进话题里看不见），
+		// 用户在话题里问就回同一个话题（否则卡片跑到主会话去）。
+		const opts = this.activeAnchor;
 
 		if (!dialog) {
 			// notify 值得转；其余 setStatus/setWidget 之类在飞书里没意义
 			if (req.method === "notify" && req.message) {
-				if (chatId) await this.sendText(chatId, `🔔 ${req.message}`);
+				if (chatId) await this.sendText(chatId, `🔔 ${req.message}`, opts);
 				else log.debug(`[ui] ${req.message}`);
 			} else {
 				log.debug(`[ui] 忽略 ${req.method}`);
@@ -376,7 +381,7 @@ export class Bridge {
 					],
 					footer: timeoutMs ? `${Math.round(timeoutMs / 1000)} 秒内不点，按拒绝处理；也可以直接回「允许」/「拒绝」` : "也可以直接回「允许」/「拒绝」",
 				});
-				const sent = await this.channel.send(chatId, { card });
+				const sent = await this.channel.send(chatId, { card }, opts);
 				log.info(`[ui] 已发确认卡片 ${sent.messageId}（请求 ${req.id}）`);
 				this.trackPending({
 					id: req.id,
@@ -398,7 +403,7 @@ export class Bridge {
 					.filter(Boolean)
 					.join("\n\n");
 				if (options.length === 0) {
-					await this.sendText(chatId, `${title}\n\n（没有可选项，已按取消处理）`);
+					await this.sendText(chatId, `${title}\n\n（没有可选项，已按取消处理）`, opts);
 					this.pi.respondUi(req.id, { cancelled: true });
 					return;
 				}
@@ -412,7 +417,7 @@ export class Bridge {
 					})),
 					footer: timeoutMs ? `${Math.round(timeoutMs / 1000)} 秒内不选按取消处理；也可以回数字` : "也可以回数字",
 				});
-				const sent = await this.channel.send(chatId, { card });
+				const sent = await this.channel.send(chatId, { card }, opts);
 				log.info(`[ui] 已发选择题卡片 ${sent.messageId}（请求 ${req.id}）`);
 				this.trackPending({
 					id: req.id,
@@ -430,7 +435,7 @@ export class Bridge {
 
 			if (req.method === "input" || req.method === "editor") {
 				const extra = req.method === "input" && req.placeholder ? `\n示例：${req.placeholder}` : "";
-				await this.sendText(chatId, `⌨️ ${title}${extra}\n\n直接回一条文字就行。`);
+				await this.sendText(chatId, `⌨️ ${title}${extra}\n\n直接回一条文字就行。`, opts);
 				this.trackPending({
 					id: req.id,
 					kind: "text",
@@ -568,7 +573,7 @@ export class Bridge {
 
 	private async replyAndGetId(msg: NormalizedMessage, text: string): Promise<string | undefined> {
 		try {
-			const res = await this.channel.send(msg.chatId, { text }, { replyTo: msg.messageId, replyInThread: true });
+			const res = await this.channel.send(msg.chatId, { text }, anchorOf(msg));
 			return res.messageId;
 		} catch (error) {
 			log.warn(`[feishu] 回执发送失败: ${errText(error)}`);
@@ -576,11 +581,12 @@ export class Bridge {
 		}
 	}
 
-	private async sendText(
-		chatId: string,
-		text: string,
-		opts?: { replyTo?: string; replyInThread?: boolean },
-	): Promise<void> {
+	/** 跟着用户这条消息的位置回（话题 or 主会话）。 */
+	private async replyText(msg: NormalizedMessage, text: string): Promise<void> {
+		await this.sendText(msg.chatId, text, anchorOf(msg));
+	}
+
+	private async sendText(chatId: string, text: string, opts?: ReplyAnchor): Promise<void> {
 		try {
 			await this.channel.send(chatId, { text }, opts);
 		} catch (error) {
@@ -590,7 +596,7 @@ export class Bridge {
 
 	private async sendMarkdown(msg: NormalizedMessage, markdown: string): Promise<void> {
 		try {
-			await this.channel.send(msg.chatId, { markdown }, { replyTo: msg.messageId, replyInThread: true });
+			await this.channel.send(msg.chatId, { markdown }, anchorOf(msg));
 		} catch (error) {
 			log.warn(`[feishu] 发送结果失败: ${errText(error)}`);
 		}
@@ -609,9 +615,22 @@ export class Bridge {
 	}
 
 	/** 编辑额度用尽后的兜底：直接发一条新消息，而不是原地编辑。 */
-	async sendFallback(chatId: string, text: string, replyTo?: string): Promise<void> {
-		await this.sendText(chatId, text, replyTo ? { replyTo, replyInThread: true } : undefined);
+	async sendFallback(chatId: string, text: string, anchor?: ReplyAnchor): Promise<void> {
+		await this.sendText(chatId, text, anchor);
 	}
+}
+
+/**
+ * 回复锚点：用户在哪说，bot 就在哪回。
+ * 话题里的消息回进同一个话题（否则卡片跑到主会话）；主会话的消息平铺回去（否则卡片藏进话题里看不见）。
+ */
+type ReplyAnchor = { replyTo: string; replyInThread: true } | undefined;
+
+function anchorOf(
+	msg: Pick<NormalizedMessage, "messageId" | "threadId" | "rootId">,
+): ReplyAnchor {
+	// 只看 threadId/rootId：parent_id（引用回复）不算话题，引用回复应该留在主会话。
+	return msg.threadId || msg.rootId ? { replyTo: msg.messageId, replyInThread: true } : undefined;
 }
 
 /** 域名配置：feishu/lark 用 SDK 枚举，其它当作完整 base URL。 */
@@ -641,7 +660,7 @@ class Progress {
 		private readonly bridge: Bridge,
 		private readonly messageId: string | undefined,
 		private readonly chatId: string,
-		private readonly replyTo: string | undefined,
+		private readonly anchor: ReplyAnchor,
 		private readonly intervalMs: number = PROGRESS_INTERVAL_MS,
 	) {
 		if (this.messageId) this.schedule();
@@ -703,7 +722,7 @@ class Progress {
 			} else if (outcome === "exhausted") {
 				this.exhausted = true;
 				// 额度用尽：发一条新消息说明还在跑，之后的进度/结果也改用新消息。
-				await this.bridge.sendFallback(this.chatId, body, this.replyTo);
+				await this.bridge.sendFallback(this.chatId, body, this.anchor);
 				return;
 			}
 		}
@@ -721,12 +740,12 @@ class Progress {
 		if (!this.messageId) return;
 		if (this.pendingEdit) await this.pendingEdit.catch(() => undefined);
 		if (this.exhausted) {
-			await this.bridge.sendFallback(this.chatId, summary, this.replyTo);
+			await this.bridge.sendFallback(this.chatId, summary, this.anchor);
 			return;
 		}
 		const outcome = await this.bridge.editText(this.messageId, summary);
 		if (outcome === "exhausted") {
-			await this.bridge.sendFallback(this.chatId, summary, this.replyTo);
+			await this.bridge.sendFallback(this.chatId, summary, this.anchor);
 		}
 	}
 }

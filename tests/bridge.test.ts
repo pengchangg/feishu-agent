@@ -300,6 +300,41 @@ test("确认卡片必须平铺到会话主列表（reply 进话题等于用户�
 	assert.equal(envelope.opts, undefined, "卡片必须走 message.create 平铺，不能 reply 进话题");
 });
 
+test("话题里的对话：回执和卡片都留在话题内，不跳到主会话", async () => {
+	const { channel, pi } = await mount({
+		nextRun: async () => {
+			pi.emit("ui_request", { id: "ui_th", method: "confirm", title: "确认", message: "sudo -n true", timeout: 300000 });
+			await tick(20);
+			return result("done");
+		},
+	});
+
+	channel.emit("message", { ...message("执行 sudo"), threadId: "omt_1", rootId: "om_root" });
+	await tick(80);
+
+	assert.equal(channel.sent[0]?.opts?.replyTo, "om_1", "回执要回到话题里");
+	const envelope = channel.cardEnvelopes()[0];
+	assert.ok(envelope, "应发出确认卡片");
+	assert.equal(envelope.opts?.replyTo, "om_1", "卡片也得留在话题里，不能跑主会话去");
+	assert.equal(envelope.opts?.replyInThread, true);
+});
+
+test("主会话里的对话：回执和卡片都平铺，不凭空建话题", async () => {
+	const { channel, pi } = await mount({
+		nextRun: async () => {
+			pi.emit("ui_request", { id: "ui_m", method: "confirm", title: "确认", message: "sudo -n true", timeout: 300000 });
+			await tick(20);
+			return result("done");
+		},
+	});
+
+	channel.emit("message", message("执行 sudo"));
+	await tick(80);
+
+	assert.equal(channel.sent[0]?.opts, undefined, "主会话的回执不该 reply 成话题");
+	assert.equal(channel.cardEnvelopes()[0]?.opts, undefined, "主会话的卡片应平铺");
+});
+
 test("任务收尾后进度循环必须停下（否则回执永远停在「⏳ 处理中」）", async () => {
 	const channel = new FakeChannel();
 	channel.editDelayMs = 100; // 编辑慢，保证收尾时有一次编辑还在飞
