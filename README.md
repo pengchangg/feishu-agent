@@ -21,6 +21,7 @@
 一轮任务的数据流：飞书消息 → 白名单校验 → 回一条「⏳ 收到」→ `prompt` → 边跑边原地刷新进度（工具步骤 + 输出尾巴）→ `agent_settled` → 结果用 markdown 消息回复（超长自动切分，代码块不切断）。
 
 > 完整架构图（部署视图与信任边界、模块依赖、一轮任务时序、进度回执状态机、确认卡片往返、pi 子进程生命周期）：[`docs/architecture.md`](docs/architecture.md)。
+> 飞书应用要开哪些权限、订阅哪些事件、怎么自检： [`docs/permissions.md`](docs/permissions.md)。
 
 ### 为什么要补漏轮询
 
@@ -33,11 +34,15 @@
 在 [开发者后台](https://open.feishu.cn/app) 打开你的自建应用：
 
 1. **添加应用能力** → 开启「机器人」。
-2. **权限管理**（至少）：
-   - `im:message`（读取与发送单聊/群聊消息）
+2. **权限管理**（最小可用集）：
    - `im:message:send_as_bot`（以应用身份发消息）
-   - 想连「引用回复/话题补漏」里的历史正文也能读，再加 `im:message.group_msg`、`im:message.readonly`（不加也能用，只是引用块和群补漏轮询会静默降级）
-   - 如果发图片/文件再加 `im:resource`
+   - `im:message:update`（原地刷新进度、更新卡片）
+   - `im:message:readonly`（引用回复时拉被引用的那条）
+   - `im:message.p2p_msg:readonly`（私聊补漏轮询）
+   - 想让**群**消息也走补漏轮询，再加 `im:message.group_msg`（不加只影响群补漏，正常对话/话题免 @/引用正文都不受影响）
+   - 如果要发图片/文件再加 `im:resource`
+
+   > 完整清单（含已授权但用不到的、事件订阅、实测状态、自检脚本）：[docs/permissions.md](docs/permissions.md)
 3. **事件订阅** → 接收方式选「**使用长连接接收事件**」，然后添加：
    - `im.message.receive_v1`（接收消息）
    - `im.chat.member.bot.added_v1`（机器人被拉进群，可选）
@@ -139,7 +144,7 @@ npm test                   # 54 条：guard 规则、卡片结构、补漏轮询
 | 日志「非白名单用户」 | 把日志里的 open_id 加到 `OWNER_OPEN_IDS` 后重启 |
 | 群里 @ 没反应 | 主会话里必须 @ 到机器人（`FEISHU_GROUP_MENTION=always` 时话题里也要 @）；群 `chat_id` 还得在 `FEISHU_GROUP_ALLOWLIST` 里（留空不限）；`journalctl` 里搜 `被策略拦下` |
 | 话题里回复没反应 | 正常应该免 @ 直接处理；没反应先看 `journalctl` 有没有 `[feishu] 收到消息 … thread=`。`FEISHU_GROUP_MENTION=always` 时话题内也要 @，改回 `thread` 后重启 |
-| 引用了消息，Agent 却说不知道引用了什么 | 引用正文要另外调 `im.v1.message.get` 去拉，缺读消息权限（`230027`）就只能降级：`journalctl` 里搜 `[quote]`，需要 `im:message.group_msg` / `im:message.readonly` |
+| 引用了消息，Agent 却说不知道引用了什么 | 引用正文要另外调 `im.v1.message.get` 去拉，缺 `im:message:readonly` 就只能降级：`journalctl` 里搜 `[quote]`。注意 `im:message.group_msg` 不管这个，它只管群消息补漏轮询 |
 | 卡片按钮点了没反应 | 后台没订阅 `card.action.trigger` 回调；先用文字「允许」 |
 | 确认卡片压根没出现 | 卡片跟着你说话的位置走：主会话问就看主会话，话题里问就看那个话题。`journalctl` 里搜 `[ui] 已发` 能确认卡片到底发没发出去；`journalctl` 里搜 `[ui] 已发`。日志写 `没有活动对话，自动拒绝` 说明那条 ui 请求到达时桥接没在跑任务（多半是进程刚重启/双开） |
 | 回执卡在「⏳ 处理中」不动 | 老版本 bug（收尾时在飞的那次编辑会重新排期）已在 `5f4b74b` 之后修掉；升级后 `systemctl --user restart feishu-agent` 即可 |
