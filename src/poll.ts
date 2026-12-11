@@ -76,6 +76,23 @@ function textOf(item: ListedMessage): string {
 	}
 }
 
+/** 图片/文件消息里的 file_key（列表接口的 body 没被 SDK 归一化，得自己拆）。 */
+function resourcesOf(item: ListedMessage): NormalizedMessage["resources"] {
+	if (item.msg_type !== "image" && item.msg_type !== "file") return [];
+	const raw = item.body?.content;
+	if (!raw) return [];
+	try {
+		const parsed = JSON.parse(raw) as Record<string, unknown>;
+		const key = item.msg_type === "image" ? parsed.image_key : parsed.file_key;
+		if (typeof key !== "string" || !key) return [];
+		if (item.msg_type === "image") return [{ type: "image", fileKey: key }];
+		const fileName = typeof parsed.file_name === "string" ? parsed.file_name : undefined;
+		return [{ type: "file", fileKey: key, fileName }];
+	} catch {
+		return [];
+	}
+}
+
 function mentionsBot(item: ListedMessage, botIds: string[]): boolean {
 	if (botIds.length === 0) return true;
 	return (item.mentions ?? []).some((mention) => !!mention.id && botIds.includes(mention.id));
@@ -102,7 +119,7 @@ function isPermissionDenied(error: unknown): boolean {
 
 /**
  * 把列表接口的 item 变成 bridge 能吃的消息。
- * 只认「用户发的文本消息」：机器人自己发的、图片/卡片等非文本、已删除的都跳过。
+ * 只认用户发的文本/图片/文件：机器人自己发的、卡片等其它类型、已删除的都跳过。
  */
 export function toNormalized(
 	item: ListedMessage,
@@ -111,7 +128,8 @@ export function toNormalized(
 ): NormalizedMessage | undefined {
 	if (!item.message_id || !item.chat_id) return undefined;
 	if (item.deleted) return undefined;
-	if (item.msg_type !== "text") return undefined;
+	const isMedia = item.msg_type === "image" || item.msg_type === "file";
+	if (item.msg_type !== "text" && !isMedia) return undefined;
 	const senderType = item.sender?.sender_type;
 	if (senderType && senderType !== "user") return undefined;
 	const senderId = item.sender?.id;
@@ -119,15 +137,18 @@ export function toNormalized(
 	const kind: ChatKind = item.chat_type === "p2p" ? "p2p" : "group";
 	// 群里：主会话要 @ 机器人；话题里的追问免 @（`FEISHU_GROUP_MENTION=always` 时一律要 @）
 	if (kind === "group" && !groupMessageAllowed(item, botIds, groupMention)) return undefined;
-	const content = cleanMentionTokens(textOf(item));
+	const resources = resourcesOf(item);
+	// 图片/文件拿不到 file_key 就没法下载，也就没必要送进流程
+	if (isMedia && resources.length === 0) return undefined;
+	const content = isMedia ? "" : cleanMentionTokens(textOf(item));
 	return {
 		messageId: item.message_id,
 		chatId: item.chat_id,
 		chatType: kind,
 		senderId,
 		content,
-		rawContentType: item.msg_type,
-		resources: [],
+		rawContentType: item.msg_type ?? "text",
+		resources,
 		mentions: [],
 		mentionAll: false,
 		mentionedBot: kind === "p2p" ? true : mentionsBot(item, botIds),

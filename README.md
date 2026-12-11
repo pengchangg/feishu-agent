@@ -139,7 +139,7 @@ journalctl --user -u feishu-agent -f
 
 ```bash
 npm run typecheck          # tsc --noEmit
-npm test                   # 75 条：guard 规则、卡片结构、补漏轮询、引用正文、媒体收发、Bridge 全流程（假 channel + 假 pi）
+npm test                   # 77 条：guard 规则、卡片结构、补漏轮询、引用正文、媒体收发、Bridge 全流程（假 channel + 假 pi）
 ```
 
 `tests/bridge.test.ts` 用假 channel/假 pi 跑完了白名单、排队、命令分支、确认卡片、文字兜底、进程崩溃通知；真正连飞书只需要填 `.env` 后 `npm start` 验证一次。

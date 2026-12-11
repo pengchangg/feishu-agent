@@ -177,7 +177,7 @@ stateDiagram-v2
 flowchart LR
   ev["事件路径<br/>onMessage → eventIds.add"] --> H["handleIncoming"]
   poll["每 FEISHU_POLL_MS<br/>pollChat(chatId)"] --> L["im.v1.message.list<br/>ByCreateTimeDesc, 20 条"]
-  L --> N{"toNormalized<br/>文本 & 用户 & 群消息：@bot 或话题内"}
+  L --> N{"toNormalized<br/>文本/图片/文件 & 用户 & 群消息：@bot 或话题内"}
   N -- 否 --> X["丢弃"]
   N -- 是 --> T{"create_time > 基线?"}
   T -- 否 --> X
@@ -188,6 +188,7 @@ flowchart LR
 ```
 
 - **基线**：每个会话首轮只记基线时间戳，避免一上线把历史消息当新任务重跑。
+- **媒体**：图片/文件消息也会补收——`toNormalized` 从 `body.content` 里挖出 `image_key` / `file_key` 填进 `resources`，交给 bridge 走同一套下载流程。
 - **去重**：`eventIds` / `polledIds` 两个 `IdRing`（各 2000 条），事件迟到了也不会跑第二遍。
 - **会话来源**：`FEISHU_POLL_CHATS` 预置 + 事件送过的会话自动记录，落盘在 `chats.json`。
 - **权限失败**：错误码 230027/230002/230013 视为「应用没读消息权限」，该会话记入 `disabled` 永久跳过，不刷日志。

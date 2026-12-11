@@ -334,3 +334,32 @@ test("ChatPoller：其它错误照常重试（下一轮还会拉）", async () =
 	await poller.pollOnce();
 	assert.equal(calls, 2, "普通网络错误应该继续重试");
 });
+
+test("toNormalized：图片/文件消息也补收，带上下载用的 file_key", () => {
+	const image = toNormalized(
+		item({
+			message_id: "om_img",
+			msg_type: "image",
+			body: { content: JSON.stringify({ image_key: "img_v2_1" }) },
+		}),
+	);
+	assert.deepEqual(image?.resources, [{ type: "image", fileKey: "img_v2_1" }]);
+	assert.equal(image?.content, "", "图片没有文字，靠 resources 交给 bridge 落盘");
+	assert.equal(image?.rawContentType, "image");
+
+	const file = toNormalized(
+		item({
+			message_id: "om_file",
+			msg_type: "file",
+			body: { content: JSON.stringify({ file_key: "file_v2_1", file_name: "报表.pdf" }) },
+		}),
+	);
+	assert.deepEqual(file?.resources, [{ type: "file", fileKey: "file_v2_1", fileName: "报表.pdf" }]);
+
+	assert.equal(
+		toNormalized(item({ msg_type: "image", body: { content: "{}" } })),
+		undefined,
+		"没有 file_key 的图片没法下载，跳过",
+	);
+	assert.equal(toNormalized(item({ msg_type: "sticker" })), undefined, "表情包等其它类型仍跳过");
+});
