@@ -36,6 +36,7 @@
 2. **权限管理**（至少）：
    - `im:message`（读取与发送单聊/群聊消息）
    - `im:message:send_as_bot`（以应用身份发消息）
+   - 想连「引用回复/话题补漏」里的历史正文也能读，再加 `im:message.group_msg`、`im:message.readonly`（不加也能用，只是引用块和群补漏轮询会静默降级）
    - 如果发图片/文件再加 `im:resource`
 3. **事件订阅** → 接收方式选「**使用长连接接收事件**」，然后添加：
    - `im.message.receive_v1`（接收消息）
@@ -63,7 +64,8 @@ npm start             # 前台跑一次，确认连得上再交给 systemd
 | 变量 | 说明 |
 |---|---|
 | `OWNER_OPEN_IDS` | 谁能指挥 Agent（逗号分隔）。留空＝**首次配置模式**：只回发送者的 open_id，不执行任何任务；填好后重启才干活 |
-| `FEISHU_GROUP_ALLOWLIST` | 允许的群 `chat_id`，留空＝任意群只要 @ 机器人就响应 |
+| `FEISHU_GROUP_ALLOWLIST` | 允许的群 `chat_id`，留空＝任意群都响应（主会话要 @ 机器人） |
+| `FEISHU_GROUP_MENTION` | 群 @ 规则：`thread`（默认）＝群里主会话要 @、**话题里的回复免 @**；`always`＝所有群消息都要 @（排错/回滚用） |
 | `AGENT_CWD` | Agent 干活的工作目录，默认 `~/Development/hmelab`（记忆库）：`AGENTS.md`、`MEMORY.md`、`memory/` 和 `.agents/skills` 直接成为上下文 |
 | `AGENT_SESSION_DIR` | 会话文件落盘位置，默认 `~/.local/state/feishu-agent/sessions`（只用于翻查；重启／崩溃后开新会话，不续聊） |
 | `AGENT_MODEL` | 钉死模型，`provider/id` 写法，默认 `homelab/deepseek-flash`；不填用 pi 自己的默认模型 |
@@ -100,6 +102,8 @@ journalctl --user -u feishu-agent -f
 | 操作 | 效果 |
 |---|---|
 | 直接发消息 | 给 Agent 下任务 |
+| 群里发消息 | 主会话里要 `@机器人`；由这条消息延伸出的话题（thread）里可以直接回，不用再 @ |
+| 引用某条消息 + `@机器人` | 被引用那条的正文会一起交给 Agent（图片/文件/卡片用占位符），拉不到就按普通消息处理 |
 | `/help` | 用法 |
 | `/status` | 模型、是否在跑、排队数、会话文件 |
 | `/stop` | 中止当前任务 |
@@ -113,7 +117,7 @@ journalctl --user -u feishu-agent -f
 
 ## 五、安全边界（务必知道）
 
-- **这是给 owner 的遥控器，不是多租户服务**：白名单外的消息全部静默丢弃（含卡片点击）。
+- **这是给 owner 的遥控器，不是多租户服务**：白名单外的消息全部静默丢弃（含卡片点击）。话题内免 @ 也只对白名单 open_id 生效。
 - **确认 ≠ 沙箱**：guard 只按命令文本匹配，绕过去的写法（脚本文件里藏 `rm -rf`、拼接字符串）匹配不到。真要紧的隔离得靠单独用户/容器/VM。
 - `pi` 以 `pengchang` 身份跑，能碰 `pengchang` 能碰的一切；`AGENT_CWD` 只影响工具默认目录，不限制访问范围。
 - 飞书侧 App Secret 等价于机器人身份，泄露就换新的。
@@ -122,7 +126,7 @@ journalctl --user -u feishu-agent -f
 
 ```bash
 npm run typecheck          # tsc --noEmit
-npm test                   # 37 条：guard 规则、卡片结构、补漏轮询、Bridge 全流程（假 channel + 假 pi）
+npm test                   # 54 条：guard 规则、卡片结构、补漏轮询、引用正文、Bridge 全流程（假 channel + 假 pi）
 ```
 
 `tests/bridge.test.ts` 用假 channel/假 pi 跑完了白名单、排队、命令分支、确认卡片、文字兜底、进程崩溃通知；真正连飞书只需要填 `.env` 后 `npm start` 验证一次。
@@ -133,7 +137,9 @@ npm test                   # 37 条：guard 规则、卡片结构、补漏轮询
 |---|---|
 | 启动就退出 | 看 `journalctl --user -u feishu-agent`；常见是 `.env` 缺项或 App ID/Secret 错 |
 | 日志「非白名单用户」 | 把日志里的 open_id 加到 `OWNER_OPEN_IDS` 后重启 |
-| 群里 @ 没反应 | 群 `chat_id` 不在 `FEISHU_GROUP_ALLOWLIST`，或没 @ 到机器人 |
+| 群里 @ 没反应 | 主会话里必须 @ 到机器人（`FEISHU_GROUP_MENTION=always` 时话题里也要 @）；群 `chat_id` 还得在 `FEISHU_GROUP_ALLOWLIST` 里（留空不限）；`journalctl` 里搜 `被策略拦下` |
+| 话题里回复没反应 | 正常应该免 @ 直接处理；没反应先看 `journalctl` 有没有 `[feishu] 收到消息 … thread=`。`FEISHU_GROUP_MENTION=always` 时话题内也要 @，改回 `thread` 后重启 |
+| 引用了消息，Agent 却说不知道引用了什么 | 引用正文要另外调 `im.v1.message.get` 去拉，缺读消息权限（`230027`）就只能降级：`journalctl` 里搜 `[quote]`，需要 `im:message.group_msg` / `im:message.readonly` |
 | 卡片按钮点了没反应 | 后台没订阅 `card.action.trigger` 回调；先用文字「允许」 |
 | 确认卡片压根没出现 | 卡片跟着你说话的位置走：主会话问就看主会话，话题里问就看那个话题。`journalctl` 里搜 `[ui] 已发` 能确认卡片到底发没发出去；`journalctl` 里搜 `[ui] 已发`。日志写 `没有活动对话，自动拒绝` 说明那条 ui 请求到达时桥接没在跑任务（多半是进程刚重启/双开） |
 | 回执卡在「⏳ 处理中」不动 | 老版本 bug（收尾时在飞的那次编辑会重新排期）已在 `5f4b74b` 之后修掉；升级后 `systemctl --user restart feishu-agent` 即可 |

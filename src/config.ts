@@ -49,6 +49,15 @@ function list(name: string): string[] {
 		.filter(Boolean);
 }
 
+/** 枚举型配置：认不出来就回落到默认值，并提示可选值。 */
+function choice<T extends string>(name: string, allowed: readonly T[], fallback: T): T {
+	const v = optional(name)?.toLowerCase();
+	if (!v) return fallback;
+	if ((allowed as readonly string[]).includes(v)) return v as T;
+	console.warn(`[config] ${name}=${v} 不认识，按 ${fallback} 处理（可选：${allowed.join(" / ")}）`);
+	return fallback;
+}
+
 const ownerOpenIds = list("OWNER_OPEN_IDS");
 /** 白名单为空时进入「首次配置模式」：只回复发送者的 open_id，不执行任何任务。 */
 const probeMode = ownerOpenIds.length === 0;
@@ -67,6 +76,8 @@ export const config = {
 		domain: optional("FEISHU_DOMAIN") ?? "feishu",
 		ownerOpenIds,
 		groupAllowlist: list("FEISHU_GROUP_ALLOWLIST"),
+		/** 群消息的 @ 规则：thread = 话题里免 @（默认）；always = 所有群消息都要 @。 */
+		groupMention: choice("FEISHU_GROUP_MENTION", ["thread", "always"] as const, "thread"),
 	},
 	pi: {
 		bin: optional("AGENT_PI_BIN") ?? "pi",

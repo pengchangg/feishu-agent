@@ -44,8 +44,13 @@ export interface ChatPollerDeps {
 	chats(): Map<string, ChatKind>;
 	/** 机器人自己的标识（open_id/app_id），用来过滤「自己发的消息」和判断群里有没有 @ 它。 */
 	botIds?: () => string[];
+	/** 群消息的 @ 规则：thread = 话题里免 @（默认）；always = 所有群消息都要 @。 */
+	groupMention?: GroupMention;
 	intervalMs?: number;
 }
+
+/** 群消息 @ 规则（与 bridge 的 Bridge.mentionOk 保持一致）。 */
+export type GroupMention = "thread" | "always";
 
 /** create_time 是毫秒时间戳的字符串。 */
 export function timeOf(item: ListedMessage): number {
@@ -76,6 +81,12 @@ function mentionsBot(item: ListedMessage, botIds: string[]): boolean {
 	return (item.mentions ?? []).some((mention) => !!mention.id && botIds.includes(mention.id));
 }
 
+/** 群消息该不该理：@ 了机器人算，话题（thread）里的消息在 groupMention=thread 时也算。 */
+function groupMessageAllowed(item: ListedMessage, botIds: string[], groupMention: GroupMention): boolean {
+	if (mentionsBot(item, botIds)) return true;
+	return groupMention === "thread" && !!(item.thread_id || item.root_id);
+}
+
 /** 飞书错误码（AxiosError 里的业务码也一并看出来）。 */
 function errorCode(error: unknown): number | undefined {
 	const raw = error as Record<string, any> | null | undefined;
@@ -96,6 +107,7 @@ function isPermissionDenied(error: unknown): boolean {
 export function toNormalized(
 	item: ListedMessage,
 	botIds: string[] = [],
+	groupMention: GroupMention = "thread",
 ): NormalizedMessage | undefined {
 	if (!item.message_id || !item.chat_id) return undefined;
 	if (item.deleted) return undefined;
@@ -105,8 +117,8 @@ export function toNormalized(
 	const senderId = item.sender?.id;
 	if (!senderId || botIds.includes(senderId)) return undefined;
 	const kind: ChatKind = item.chat_type === "p2p" ? "p2p" : "group";
-	// 群里仍然遵守「要 @ 机器人才理」的策略；私聊不用
-	if (kind === "group" && !mentionsBot(item, botIds)) return undefined;
+	// 群里：主会话要 @ 机器人；话题里的追问免 @（`FEISHU_GROUP_MENTION=always` 时一律要 @）
+	if (kind === "group" && !groupMessageAllowed(item, botIds, groupMention)) return undefined;
 	const content = cleanMentionTokens(textOf(item));
 	return {
 		messageId: item.message_id,
@@ -211,7 +223,7 @@ export class ChatPoller {
 			const at = timeOf(item);
 			if (!at || at <= base) continue;
 			next = Math.max(next, at);
-			const msg = toNormalized(item, botIds);
+			const msg = toNormalized(item, botIds, this.deps.groupMention ?? "thread");
 			if (msg && this.deps.deliver(msg)) caught += 1;
 		}
 		if (next > base) this.baseline.set(chatId, next);

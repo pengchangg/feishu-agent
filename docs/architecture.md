@@ -97,9 +97,9 @@ sequenceDiagram
     F-->>C: items[]
     C->>B: deliver(归一化消息)
   end
-  B->>B: 去重（IdRing）→ 白名单 → 命令分支
+  B->>B: 去重（IdRing）→ @ 判定 → 白名单 → 命令分支
   B->>F: 发回执「⏳ 收到」→ 记下 message_id
-  B->>P: run(text)
+  B->>P: run(prompt)  ← 有引用时带「[引用 · 身份] + 正文」块
   P->>A: prompt 命令（JSONL）
   loop 执行期间
     A-->>P: text_delta / tool_execution_start|end
@@ -127,6 +127,8 @@ sequenceDiagram
 
 - **串行**：`Bridge.jobChain` 是一条 promise 链，同一时刻只有一个 `pi.run()`；后来的消息先回「⏳ 已排队（前面还有 N 个任务）」。SDK 自带的 `chatQueue` 被刻意关掉——它会把卡片点击也一起堵住。
 - **落位**：「在哪说就在哪回」。`anchorOf(msg)` 只看 `threadId`/`rootId`：话题里发的就 `replyInThread: true`，主会话发的就平铺（引用回复 `parentId` 不算话题）。整轮的进度、卡片、结果都跟着同一个锚点。
+- **@ 判定**：SDK 的 `requireMention` 已关掉（否则话题里的回复在 SDK 层就被丢），由 `Bridge.mentionOk()` 接管：私聊一律处理；群主会话必须 @；话题里的消息免 @（`FEISHU_GROUP_MENTION=always` 可关掉这条放宽）。`poll.ts` 的 `groupMessageAllowed()` 用同一套规则。
+- **引用**：飞书的回复消息只给 `parent_id`，正文不在事件里。`QuoteFetcher` 用 `im.v1.message.get` 把被引用那条拉下来，拼成 `[引用 · 你/机器人/其他成员]` + 正文塞到 prompt 前面；拉不到（缺权限）只 warn 一次，本条按无引用处理。命令与确认文字不吃这个前缀。
 - **收尾**：`Progress.stop()` 先置 `done`，`finish()` 等在飞的那次编辑落地再写总结，否则旧进度会把总结盖回去（`5f4b74b` 修的 bug）。
 
 ## 4. 进度回执状态机（飞书单条消息 20 次编辑上限）
@@ -152,7 +154,7 @@ stateDiagram-v2
 flowchart LR
   ev["事件路径<br/>onMessage → eventIds.add"] --> H["handleIncoming"]
   poll["每 FEISHU_POLL_MS<br/>pollChat(chatId)"] --> L["im.v1.message.list<br/>ByCreateTimeDesc, 20 条"]
-  L --> N{"toNormalized<br/>文本 & 用户 & 群里 @bot"}
+  L --> N{"toNormalized<br/>文本 & 用户 & 群消息：@bot 或话题内"}
   N -- 否 --> X["丢弃"]
   N -- 是 --> T{"create_time > 基线?"}
   T -- 否 --> X

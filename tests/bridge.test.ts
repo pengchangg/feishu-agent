@@ -30,6 +30,15 @@ class FakeChannel implements LarkLike {
 	sent: { chatId: string; content: any; opts?: any; messageId: string }[] = [];
 	edits: { messageId: string; text: string }[] = [];
 	updatedCards: { messageId: string; card: any }[] = [];
+	/** `im.v1.message.get` 返回的被引用消息；设为 error 就模拟没权限。 */
+	quoted: any = {
+		message_id: "om_parent",
+		msg_type: "text",
+		body: { content: JSON.stringify({ text: "磁盘告警：/ 用到 92%" }) },
+		sender: { id: "ou_stranger", id_type: "open_id", sender_type: "user" },
+	};
+	quoteError: any = undefined;
+	quoteCalls: string[] = [];
 	/** 模拟飞书单条消息编辑上限：编辑第 N+1 次时抛“不能再编辑”错误。默认 Infinity 不抛。 */
 	editLimit = Infinity;
 	/** 模拟编辑接口的延迟（毫秒），用来造出“收尾时还有一次编辑在飞”的场景。 */
@@ -69,6 +78,20 @@ class FakeChannel implements LarkLike {
 
 	async connect() {}
 	async disconnect() {}
+
+	rawClient = {
+		im: {
+			v1: {
+				message: {
+					get: async ({ path }: any) => {
+						this.quoteCalls.push(path.message_id);
+						if (this.quoteError) throw this.quoteError;
+						return { data: { items: this.quoted ? [this.quoted] : [] } };
+					},
+				},
+			},
+		},
+	};
 
 	texts(): string[] {
 		return this.sent.filter((m) => typeof m.content.text === "string").map((m) => m.content.text);
@@ -427,6 +450,92 @@ test("pi 进程挂了会通知当前对话", async () => {
 	pi.emit("down", { wasActive: true });
 	await tick(80);
 	assert.ok(channel.texts().some((t) => /异常退出/.test(t)));
+});
+
+test("群里主会话没 @：不执行也不回任何消息（只在 debug 日志里留一笔）", async () => {
+	const { channel, pi } = await mount();
+	channel.emit("message", { ...message("随口一句"), chatType: "group" });
+	await tick(60);
+	assert.equal(pi.runs.length, 0, "群里没 @ 不该开工");
+	assert.equal(channel.sent.length, 0, "也不该回嘴");
+});
+
+test("群里主会话 @ 了机器人：正常处理", async () => {
+	const { channel, pi } = await mount();
+	channel.emit("message", { ...message("看下磁盘"), chatType: "group", mentionedBot: true });
+	await tick(60);
+	assert.deepEqual(pi.runs, ["看下磁盘"]);
+	assert.equal(channel.sent[0]?.opts, undefined, "主会话里平铺回来");
+});
+
+test("群里话题内不 @ 也处理，回复仍留在话题里", async () => {
+	const { channel, pi } = await mount();
+	channel.emit("message", {
+		...message("df -h 这个怎么看"),
+		messageId: "om_t",
+		chatType: "group",
+		threadId: "omt_1",
+		rootId: "om_root",
+	});
+	await tick(60);
+
+	assert.deepEqual(pi.runs, ["df -h 这个怎么看"]);
+	assert.equal(channel.sent[0]?.opts?.replyTo, "om_t", "回执要回到话题里");
+	assert.equal(channel.sent[0]?.opts?.replyInThread, true);
+});
+
+test("话题里 @所有人（mentionAll）不处理", async () => {
+	const { channel, pi } = await mount();
+	channel.emit("message", { ...message("通知一下"), chatType: "group", threadId: "omt_1", mentionAll: true });
+	await tick(60);
+	assert.equal(pi.runs.length, 0, "话题里的 @所有人 不该当任务");
+});
+
+test("引用回复：被引用的那条正文会拼进 prompt", async () => {
+	const { channel, pi } = await mount();
+	channel.emit("message", {
+		...message("这条怎么处理"),
+		chatType: "group",
+		mentionedBot: true,
+		replyToMessageId: "om_parent",
+	});
+	await tick(60);
+
+	assert.deepEqual(channel.quoteCalls, ["om_parent"]);
+	assert.deepEqual(pi.runs, ["[引用 · 其他成员]\n磁盘告警：/ 用到 92%\n\n---\n这条怎么处理"]);
+});
+
+test("引用自己/机器人的消息：引用块只标身份", async () => {
+	const { channel, pi } = await mount();
+	channel.quoted = { ...channel.quoted, sender: { id: "ou_owner", sender_type: "user" } };
+	channel.emit("message", { ...message("继续"), replyToMessageId: "om_parent" });
+	await tick(60);
+	assert.equal(pi.runs[0], "[引用 · 你]\n磁盘告警：/ 用到 92%\n\n---\n继续");
+
+	channel.quoted = { ...channel.quoted, sender: { id: "ou_bot", sender_type: "app" } };
+	channel.emit("message", { ...message("再来一次"), messageId: "om_2", replyToMessageId: "om_parent2" });
+	await tick(80);
+	assert.equal(pi.runs[1], "[引用 · 机器人]\n磁盘告警：/ 用到 92%\n\n---\n再来一次");
+});
+
+test("引用回复：拉不到被引用消息（没权限）就按原文处理", async () => {
+	const { channel, pi } = await mount();
+	channel.quoteError = { response: { data: { code: 230027, msg: "need scope: im:message.group_msg" } } };
+	channel.emit("message", { ...message("这条怎么处理"), replyToMessageId: "om_parent" });
+	await tick(60);
+
+	assert.deepEqual(pi.runs, ["这条怎么处理"], "不该因为引用拉不到就丢任务");
+	assert.ok(channel.texts().some((t) => /收到/.test(t)), "回执照常");
+});
+
+test("引用 + 命令：走命令分支，不去拉引用", async () => {
+	const { channel, pi } = await mount();
+	channel.emit("message", { ...message("/status"), replyToMessageId: "om_parent" });
+	await tick(60);
+
+	assert.equal(pi.runs.length, 0);
+	assert.deepEqual(channel.quoteCalls, [], "命令不需要引用正文");
+	assert.match(channel.markdowns().join("\n"), /Agent 状态/);
 });
 
 test("首次配置模式：白名单为空时只回 open_id，不执行任务", async () => {

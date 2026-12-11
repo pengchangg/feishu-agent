@@ -10,6 +10,7 @@ import { codeBlock, confirmCard, decidedCard } from "./cards.js";
 import { errText, log } from "./log.js";
 import { ChatPoller, ChatRegistry, type ChatKind, type ListedMessage } from "./poll.js";
 import { truncate, type PiLike, type ToolActivity, type UiRequest } from "./pi.js";
+import { QuoteFetcher, type FetchedMessage } from "./quote.js";
 
 /** Bridge 用到的 channel 能力（抽出来是为了能拿假 channel 跑测试）。 */
 export interface LarkLike {
@@ -87,7 +88,9 @@ export function createFeishuChannel(cfg: Config): LarkLike {
 			dmMode: cfg.probeMode ? "open" : "allowlist",
 			dmAllowlist: cfg.probeMode ? undefined : [...cfg.feishu.ownerOpenIds],
 			groupAllowlist: cfg.feishu.groupAllowlist.length > 0 ? [...cfg.feishu.groupAllowlist] : undefined,
-			requireMention: true,
+			// @ 判定放到 bridge 里自己做：话题（thread）里的回复不带 @，SDK 在这里会直接丢掉。
+			// 规则见 Bridge.mentionOk()：群里要 @，话题内免 @。
+			requireMention: false,
 			respondToMentionAll: false,
 		},
 		safety: {
@@ -115,6 +118,7 @@ export class Bridge {
 	private readonly polledIds = new IdRing();
 	private readonly chats: ChatRegistry;
 	private readonly poller?: ChatPoller;
+	private readonly quotes: QuoteFetcher;
 
 	constructor(
 		private readonly cfg: Config,
@@ -124,6 +128,10 @@ export class Bridge {
 	) {
 		this.channel = channel ?? createFeishuChannel(cfg);
 		this.progressIntervalMs = opts.progressIntervalMs ?? PROGRESS_INTERVAL_MS;
+		this.quotes = new QuoteFetcher({
+			getMessage: (messageId) => this.fetchMessage(messageId),
+			context: () => ({ ownerOpenIds: this.cfg.feishu.ownerOpenIds, botIds: this.botIds() }),
+		});
 		this.chats = new ChatRegistry(cfg.poll?.stateFile ?? "");
 		for (const entry of cfg.poll?.seed ?? []) {
 			const [chatId, kind] = entry.split(":");
@@ -137,6 +145,7 @@ export class Bridge {
 				deliver: (msg) => this.ingestPolled(msg),
 				chats: () => this.chats.all(),
 				botIds: () => this.botIds(),
+				groupMention: cfg.feishu.groupMention,
 			});
 			log.info(
 				`[poll] 补漏轮询已启用：每 ${Math.round(pollIntervalMs / 1000)}s 拉一次，已知会话 ${this.chats.size()} 个`,
@@ -197,6 +206,22 @@ export class Bridge {
 		return !!openId && this.cfg.feishu.ownerOpenIds.includes(openId);
 	}
 
+	/**
+	 * 群消息的 @ 规则（SDK 的 requireMention 已关掉，判定挪到这里）：
+	 * - 私聊：一律处理；
+	 * - 群主会话：必须 @ 机器人；
+	 * - 话题（thread）里的消息：免 @——飞书的 @ 只加在显式 @ 的那条上，话题里的追问天然没有 @，
+	 *   不放宽就变成「每回一句都得重新 @」。
+	 * `FEISHU_GROUP_MENTION=always` 可以把规则退回「所有群消息都要 @」。
+	 */
+	private mentionOk(msg: NormalizedMessage): boolean {
+		if (msg.chatType !== "group") return true;
+		// @所有人 不算在跟机器人说话（SDK 策略也会拦，这里保持一致，方便测试）
+		if (msg.mentionAll && !msg.mentionedBot) return false;
+		if (this.cfg.feishu.groupMention === "always") return !!msg.mentionedBot;
+		return !!msg.mentionedBot || !!(msg.threadId || msg.rootId);
+	}
+
 	/** 机器人自己的各种 id（open_id 和 app_id 都算），轮询时用来过滤自己发的消息。 */
 	private botIds(): string[] {
 		const ids = new Set<string>();
@@ -230,6 +255,23 @@ export class Bridge {
 		return (res?.data?.items ?? []) as ListedMessage[];
 	}
 
+	/** 取一条消息（拉被引用内容用）；假 channel 没有 rawClient 就当作拿不到。 */
+	private async fetchMessage(messageId: string): Promise<FetchedMessage | undefined> {
+		const api = this.channel.rawClient?.im?.v1?.message?.get;
+		if (typeof api !== "function") return undefined;
+		const res = await api({ path: { message_id: messageId } });
+		const items = (res?.data?.items ?? []) as FetchedMessage[];
+		return items[0];
+	}
+
+	/** 把被引用的那条正文拼到 prompt 前面（拿不到就原样返回）。 */
+	private async withQuote(msg: NormalizedMessage, text: string): Promise<string> {
+		const parentId = msg.replyToMessageId;
+		if (!parentId || parentId === msg.messageId) return text;
+		const block = await this.quotes.block(parentId);
+		return block ? `${block}\n\n---\n${text}` : text;
+	}
+
 	// ── 入站消息 ────────────────────────────────────────────
 
 	private async onMessage(msg: NormalizedMessage): Promise<void> {
@@ -249,6 +291,12 @@ export class Bridge {
 				`${msg.threadId ? ` thread=${msg.threadId}` : ""}${msg.rootId ? ` root=${msg.rootId}` : ""}` +
 				`：${truncate(msg.content.trim(), 60) || "（空）"}`,
 		);
+		if (!this.mentionOk(msg)) {
+			log.debug(
+				`[feishu] 群消息没 @ 机器人也不在话题里，忽略 chat=${msg.chatId} msg=${msg.messageId}`,
+			);
+			return;
+		}
 		if (this.cfg.probeMode) {
 			await this.handleProbe(msg);
 			return;
@@ -321,7 +369,8 @@ export class Bridge {
 
 		let result;
 		try {
-			result = await this.pi.run(text, {
+			const prompt = await this.withQuote(msg, text);
+			result = await this.pi.run(prompt, {
 				onDelta: (delta) => progress.onDelta(delta),
 				onToolStart: (activity) => progress.onToolStart(activity),
 				onToolEnd: (toolName, isError) => progress.onToolEnd(toolName, isError),

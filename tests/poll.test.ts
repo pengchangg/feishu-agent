@@ -154,7 +154,66 @@ test("toNormalized：机器人的消息、非文本、已删除、群里没 @ �
 	assert.equal(mentioned?.content, "看下磁盘", "去掉 @ 占位符");
 });
 
+test("toNormalized：群里话题内的消息免 @，主会话仍然要 @", () => {
+	const inThread = toNormalized(item({ chat_type: "group", thread_id: "omt_1" }), ["ou_bot"]);
+	assert.ok(inThread, "话题里的追问不该被丢掉");
+	assert.equal(inThread?.chatType, "group");
+	assert.equal(inThread?.threadId, "omt_1");
+	assert.equal(inThread?.mentionedBot, false, "确实没 @ 到机器人");
+	assert.equal(inThread?.content, "任务");
+
+	const onlyRoot = toNormalized(item({ chat_type: "group", root_id: "om_root" }), ["ou_bot"]);
+	assert.ok(onlyRoot, "只有 root_id 的也算在话题里");
+
+	assert.equal(toNormalized(item({ chat_type: "group" }), ["ou_bot"]), undefined, "群主会话没 @ 仍跳过");
+	assert.equal(
+		toNormalized(item({ chat_type: "group", thread_id: "omt_1" }), ["ou_bot"], "always"),
+		undefined,
+		"FEISHU_GROUP_MENTION=always 时话题内也要 @",
+	);
+});
+
 // ── ChatPoller ──────────────────────────────────────────────
+
+test("ChatPoller：群话题里没 @ 的消息也会补收（always 模式不补）", async () => {
+	const delivered: string[] = [];
+	const chats = () => new Map<string, ChatKind>([["oc_group", "group"]]);
+	let clock = 1000;
+	const poller = new ChatPoller({
+		listRecent: async () => [item({ message_id: "om_t", chat_type: "group", thread_id: "omt_1", create_time: `${clock}` })],
+		deliver: (msg) => {
+			delivered.push(msg.messageId);
+			return true;
+		},
+		chats,
+		botIds: () => ["ou_bot"],
+		intervalMs: 10,
+	});
+	await poller.pollOnce(); // 基线
+	clock = 2000;
+	await poller.pollOnce();
+	assert.deepEqual(delivered, ["om_t"]);
+
+	const strict: string[] = [];
+	let strictClock = 1000;
+	const strictPoller = new ChatPoller({
+		listRecent: async () => [
+			item({ message_id: "om_s", chat_type: "group", thread_id: "omt_1", create_time: `${strictClock}` }),
+		],
+		deliver: (msg) => {
+			strict.push(msg.messageId);
+			return true;
+		},
+		chats,
+		botIds: () => ["ou_bot"],
+		groupMention: "always",
+		intervalMs: 10,
+	});
+	await strictPoller.pollOnce();
+	strictClock = 2000;
+	await strictPoller.pollOnce();
+	assert.deepEqual(strict, [], "always 模式下没 @ 就不补收");
+});
 
 test("ChatPoller：第一轮只记基线，不把历史消息当新任务重跑", async () => {
 	const delivered: string[] = [];
