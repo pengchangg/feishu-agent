@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import {
 	createLarkChannel,
 	Domain,
@@ -8,9 +10,20 @@ import {
 import type { Config } from "./config.js";
 import { codeBlock, confirmCard, decidedCard } from "./cards.js";
 import { errText, log } from "./log.js";
+import {
+	fileSize,
+	formatBytes,
+	Inbox,
+	MAX_ATTACHMENTS,
+	mediaBlock,
+	type MediaRef,
+	parseOutbound,
+	planAttachment,
+	stripMediaPlaceholders,
+} from "./media.js";
 import { ChatPoller, ChatRegistry, type ChatKind, type ListedMessage } from "./poll.js";
 import { truncate, type PiLike, type ToolActivity, type UiRequest } from "./pi.js";
-import { QuoteFetcher, type FetchedMessage } from "./quote.js";
+import { QuoteFetcher, type FetchedMessage, type QuotedResource } from "./quote.js";
 
 /** Bridge 用到的 channel 能力（抽出来是为了能拿假 channel 跑测试）。 */
 export interface LarkLike {
@@ -119,6 +132,9 @@ export class Bridge {
 	private readonly chats: ChatRegistry;
 	private readonly poller?: ChatPoller;
 	private readonly quotes: QuoteFetcher;
+	/** 收发图片/文件的开关与落盘目录（FEISHU_MEDIA=off 时整块关掉）。 */
+	private readonly mediaEnabled: boolean;
+	private readonly inbox: Inbox;
 
 	constructor(
 		private readonly cfg: Config,
@@ -128,8 +144,11 @@ export class Bridge {
 	) {
 		this.channel = channel ?? createFeishuChannel(cfg);
 		this.progressIntervalMs = opts.progressIntervalMs ?? PROGRESS_INTERVAL_MS;
+		this.mediaEnabled = cfg.feishu.media;
+		this.inbox = new Inbox(cfg.feishu.inboxDir);
 		this.quotes = new QuoteFetcher({
 			getMessage: (messageId) => this.fetchMessage(messageId),
+			download: (messageId, resource) => this.saveResource(messageId, resource),
 			context: () => ({ ownerOpenIds: this.cfg.feishu.ownerOpenIds, botIds: this.botIds() }),
 		});
 		this.chats = new ChatRegistry(cfg.poll?.stateFile ?? "");
@@ -163,6 +182,15 @@ export class Bridge {
 			log.warn("[feishu] 首次配置模式：给机器人发条消息，它会回复你的 open_id；不会执行任何任务");
 		}
 		log.info(`[agent] cwd=${this.cfg.pi.cwd} 会话目录=${this.cfg.pi.sessionDir}`);
+		if (this.mediaEnabled) {
+			const removed = this.inbox.prune(this.cfg.feishu.inboxKeepDays);
+			log.info(
+				`[media] 收发附件已开启：目录=${this.inbox.dir}` +
+					(removed > 0 ? `（清理了 ${removed} 个过期目录）` : ""),
+			);
+		} else {
+			log.info("[media] FEISHU_MEDIA=off：不下载、不解析附件，入站图片/文件按普通文本处理");
+		}
 		this.poller?.start();
 	}
 
@@ -272,6 +300,67 @@ export class Bridge {
 		return block ? `${block}\n\n---\n${text}` : text;
 	}
 
+	/** 把一条消息里的图片/文件全下载到 inbox（失败也返回 ref，只是没有 path）。 */
+	private async saveIncoming(msg: NormalizedMessage): Promise<MediaRef[]> {
+		const refs: MediaRef[] = [];
+		let index = 0;
+		for (const resource of msg.resources ?? []) {
+			if (resource.type !== "image" && resource.type !== "file") continue;
+			index += 1;
+			const kind = resource.type;
+			const saved = await this.saveResource(
+				msg.messageId,
+				{ kind, fileKey: resource.fileKey, fileName: resource.fileName },
+				index,
+			);
+			if (!saved) {
+				refs.push({ kind, name: resource.fileName, error: "下载失败" });
+				continue;
+			}
+			refs.push({ kind, path: saved, size: fileSize(saved), name: resource.fileName });
+		}
+		return refs;
+	}
+
+	/** 下载一条消息里的资源到 inbox；拿不到就返回 undefined（不抛，静默降级）。 */
+	private async saveResource(messageId: string, resource: QuotedResource, index = 1): Promise<string | undefined> {
+		const api = this.channel.rawClient?.im?.v1?.messageResource?.get;
+		if (typeof api !== "function") return undefined;
+		let res: any;
+		try {
+			res = await api({
+				params: { type: resource.kind },
+				path: { message_id: messageId, file_key: resource.fileKey },
+			});
+		} catch (error) {
+			log.warn(`[media] 下载附件失败 ${messageId}/${resource.fileKey}: ${errText(error)}`);
+			return undefined;
+		}
+		// 飞书给的图片可能不是 png（jpeg 最常见），扩展名错了模型就读不了，所以看响应头。
+		const headers = res?.headers ?? {};
+		const contentType =
+			typeof headers["content-type"] === "string" ? headers["content-type"] : headers["Content-Type"];
+		let dest: string;
+		try {
+			dest = this.inbox.destFor(messageId, index, {
+				kind: resource.kind,
+				fileName: resource.fileName,
+				contentType: typeof contentType === "string" ? contentType : undefined,
+			});
+		} catch (error) {
+			log.warn(`[media] 准备附件目录失败 ${messageId}: ${errText(error)}`);
+			return undefined;
+		}
+		try {
+			await res.writeFile(dest);
+			log.debug(`[media] 已下载附件 ${messageId}/${resource.fileKey} → ${dest}`);
+			return dest;
+		} catch (error) {
+			log.warn(`[media] 写附件失败 ${dest}: ${errText(error)}`);
+			return undefined;
+		}
+	}
+
 	// ── 入站消息 ────────────────────────────────────────────
 
 	private async onMessage(msg: NormalizedMessage): Promise<void> {
@@ -305,17 +394,33 @@ export class Bridge {
 			log.warn(`[feishu] 非白名单用户 ${msg.senderId} 发来消息，已忽略`);
 			return;
 		}
-		const text = msg.content.trim();
-		if (!text) {
-			await this.replyText(msg, "（这条消息没有文字内容，v1 只处理文本）");
+		const text = stripMediaPlaceholders(msg.content);
+		// 待处理的确认/选择题优先：用户回「允许」时顺手带张图，不能把图混进确认分支。
+		if (text && this.tryResolvePendingText(msg, text)) {
+			if (msg.resources?.length > 0) {
+				log.warn(`[media] ${msg.messageId} 按确认/选择处理，忽略了 ${msg.resources.length} 个附件`);
+			}
 			return;
 		}
-		if (this.tryResolvePendingText(msg, text)) return;
 		if (text.startsWith("/")) {
+			if (msg.resources?.length > 0) {
+				log.warn(`[media] ${msg.messageId} 是命令（${text.split(/\s+/)[0]}），忽略了 ${msg.resources.length} 个附件`);
+			}
 			await this.handleCommand(msg, text);
 			return;
 		}
-		this.enqueue(msg, text);
+		// 入站附件先落盘：事件里只有 file_key，模型看不到内容，得给它本地路径。
+		const refs = this.mediaEnabled && msg.resources?.length > 0 ? await this.saveIncoming(msg) : [];
+		const block = mediaBlock(refs);
+		const prompt = block ? (text ? `${text}\n\n${block}` : block) : text;
+		if (!prompt) {
+			await this.replyText(msg, "（这条消息没有可处理的内容：支持文本、图片、文件）");
+			return;
+		}
+		if (refs.length > 0) {
+			log.info(`[media] ${msg.messageId} 附件：${refs.map((r) => r.path ?? r.error).join(", ")}`);
+		}
+		this.enqueue(msg, prompt);
 	}
 
 	/** 首次配置模式：不管谁发消息，只回 open_id，不执行任何任务。 */
@@ -397,13 +502,55 @@ export class Bridge {
 		progress.stop();
 		await progress.finish(`✅ 完成 · ${seconds}s · ${result.toolCalls} 步`);
 
-		const answer = result.text.trim();
+		const raw = result.text.trim();
+		// agent 用 `MEDIA:/路径` 说「把这个发给我」；FEISHU_MEDIA=off 时当普通文本处理。
+		const plan = this.mediaEnabled
+			? parseOutbound(raw)
+			: { text: raw, paths: [] as string[], dropped: 0 };
+		const answer = plan.text.trim();
 		if (answer) {
 			await this.sendMarkdown(msg, answer);
-		} else if (result.errors.length > 0) {
-			await this.sendMarkdown(msg, `⚠️ 没有文字输出，但有报错：\n\n${codeBlock(result.errors.join("\n"))}`);
-		} else {
-			await this.sendMarkdown(msg, "✅ 完成（这一轮没有文字输出）");
+		} else if (plan.paths.length === 0) {
+			if (result.errors.length > 0) {
+				await this.sendMarkdown(msg, `⚠️ 没有文字输出，但有报错：\n\n${codeBlock(result.errors.join("\n"))}`);
+			} else {
+				await this.sendMarkdown(msg, "✅ 完成（这一轮没有文字输出）");
+			}
+		}
+		if (plan.dropped > 0) {
+			log.warn(`[media] 附件超过 ${MAX_ATTACHMENTS} 个，忽略了 ${plan.dropped} 个`);
+		}
+		if (plan.paths.length > 0) await this.sendAttachments(msg, plan.paths);
+	}
+
+	/** 把结果里的本地文件发出去：图片内联，其它作为可下载的文件消息。 */
+	private async sendAttachments(msg: NormalizedMessage, paths: string[]): Promise<void> {
+		const anchor = anchorOf(msg);
+		const failures: string[] = [];
+		for (const raw of paths.slice(0, MAX_ATTACHMENTS)) {
+			const file = path.resolve(raw);
+			try {
+				const stat = fs.statSync(file);
+				if (!stat.isFile()) throw new Error("不是普通文件");
+				const plan = planAttachment(file, stat.size);
+				if ("error" in plan) throw new Error(plan.error);
+				if (plan.kind === "image") {
+					await this.channel.send(msg.chatId, { image: { source: file } }, anchor);
+				} else {
+					await this.channel.send(msg.chatId, { file: { source: file, fileName: path.basename(file) } }, anchor);
+				}
+				log.info(`[media] 已发送${plan.kind === "image" ? "图片" : "文件"} ${file}（${formatBytes(stat.size)}）`);
+			} catch (error) {
+				failures.push(`${raw}（${errText(error)}）`);
+				log.warn(`[media] 发送附件失败 ${raw}: ${errText(error)}`);
+			}
+		}
+		if (failures.length > 0) {
+			await this.sendText(
+				msg.chatId,
+				["⚠️ 附件没发出去：", ...failures.map((line) => `- ${line}`)].join("\n"),
+				anchor,
+			);
 		}
 	}
 

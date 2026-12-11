@@ -65,6 +65,7 @@ flowchart TD
   br --> pl["poll.ts"]
   br --> pr
   br --> lg
+  br --> md["media.ts"]
   pl --> lg
   pr --> cf
   pr --> lg
@@ -72,6 +73,7 @@ flowchart TD
   br -. "LarkLike 接口（可注入假 channel）" .-> sdk["@larksuiteoapi/node-sdk"]
   pr -. "PiLike 接口（可注入假 pi）" .-> pin["pi 可执行文件"]
   gd["pi-extension/guard.ts"] -. "由 pi 加载，不经由本进程 import" .-> pin
+  md -. "prompts/media.md 通过 --append-system-prompt 注入" .-> pin
 ```
 
 两个接口 `LarkLike` / `PiLike` 存在的唯一目的是让 `tests/bridge.test.ts` 用假 channel + 假 pi 跑全流程，不必连飞书。
@@ -98,8 +100,7 @@ sequenceDiagram
     C->>B: deliver(归一化消息)
   end
   B->>B: 去重（IdRing）→ @ 判定 → 白名单 → 命令分支
-  B->>F: 发回执「⏳ 收到」→ 记下 message_id
-  B->>P: run(prompt)  ← 有引用时带「[引用 · 身份] + 正文」块
+  B->>F: 发回执「⏳ 收到」→ 记下 message_id  B->>P: run(prompt)  ← 有引用时带「[引用 · 身份] + 正文」块
   P->>A: prompt 命令（JSONL）
   loop 执行期间
     A-->>P: text_delta / tool_execution_start|end
@@ -121,6 +122,27 @@ sequenceDiagram
   P-->>B: run() 返回 RunResult
   B->>F: editMessage 回执改写成「✅ 完成 · Ns · M 步」
   B->>F: 发 markdown 结果（超 3500 字自动切分，代码块不切断）
+  opt 结果里有 MEDIA:/绝对路径
+    B->>F: image.create / file.create 上传后发图片或文件消息
+  end
+```
+
+入站图片/文件（在回执之前）：
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant F as 飞书云
+  participant B as bridge.ts
+  participant M as media.ts (Inbox)
+  participant A as pi 子进程
+
+  F-->>B: message.receive_v1（resources=[{type,file_key,fileName}]）
+  B->>B: 先剥掉 ![image](key) / <file .../> 占位符
+  B->>F: messageResource.get(type, message_id, file_key)
+  F-->>B: 二进制流
+  B->>M: writeFile(<inbox>/<message_id>/<n>_<name>)
+  B->>A: prompt + "[用户发来的图片] /path (1.2 MB)"
 ```
 
 要点：
@@ -128,7 +150,8 @@ sequenceDiagram
 - **串行**：`Bridge.jobChain` 是一条 promise 链，同一时刻只有一个 `pi.run()`；后来的消息先回「⏳ 已排队（前面还有 N 个任务）」。SDK 自带的 `chatQueue` 被刻意关掉——它会把卡片点击也一起堵住。
 - **落位**：「在哪说就在哪回」。`anchorOf(msg)` 只看 `threadId`/`rootId`：话题里发的就 `replyInThread: true`，主会话发的就平铺（引用回复 `parentId` 不算话题）。整轮的进度、卡片、结果都跟着同一个锚点。
 - **@ 判定**：SDK 的 `requireMention` 已关掉（否则话题里的回复在 SDK 层就被丢），由 `Bridge.mentionOk()` 接管：私聊一律处理；群主会话必须 @；话题里的消息免 @（`FEISHU_GROUP_MENTION=always` 可关掉这条放宽）。`poll.ts` 的 `groupMessageAllowed()` 用同一套规则。
-- **引用**：飞书的回复消息只给 `parent_id`，正文不在事件里。`QuoteFetcher` 用 `im.v1.message.get` 把被引用那条拉下来，拼成 `[引用 · 你/机器人/其他成员]` + 正文塞到 prompt 前面；拉不到（缺权限）只 warn 一次，本条按无引用处理。命令与确认文字不吃这个前缀。
+- **引用**：飞书的回复消息只给 `parent_id`，正文不在事件里。`QuoteFetcher` 用 `im.v1.message.get` 把被引用那条拉下来，拼成 `[引用 · 你/机器人/其他成员]` + 正文塞到 prompt 前面；拉不到（缺权限）只 warn 一次，本条按无引用处理。命令与确认文字不吃这个前缀。被引用的是图片/文件时，`quote.ts:resourceOf()` 取出 `file_key`，由 `Bridge.saveResource()` 下载到 inbox，引用块里写成 `[图片] /path`。
+- **媒体收发**：出站用文本协议 `MEDIA:/绝对路径`（`prompts/media.md` 通过 `--append-system-prompt` 注入告诉模型）：`media.ts:parseOutbound()` 把标记行从正文删掉，按扩展名分流成图片（≤10MB 内联）或文件消息，一轮最多 5 个，失败回一条「⚠️ 附件没发出去」。入站把 `resources` 下载到 `Inbox`（`<inbox>/<message_id>/<n>_<safe-name>`，启动时按 `FEISHU_INBOX_KEEP_DAYS` 清理），把**本地路径**写进 prompt——模型靠 `read` 自己看图。`FEISHU_MEDIA=off` 整块关闭（不下载、不解析）。
 - **收尾**：`Progress.stop()` 先置 `done`，`finish()` 等在飞的那次编辑落地再写总结，否则旧进度会把总结盖回去（`5f4b74b` 修的 bug）。
 
 ## 4. 进度回执状态机（飞书单条消息 20 次编辑上限）
@@ -237,3 +260,6 @@ stateDiagram-v2
 | 事件路径与轮询路径共用同一去重集合 | `Bridge.eventIds` / `polledIds` |
 | 配置变量统一 `AGENT_*` 前缀，不用 `PI_*` | `config.ts` / `pi.ts:buildChildEnv` |
 | 飞书侧只留白名单出口，不开入站端口 | `createFeishuChannel` 的 `policy` |
+| 确认/命令消息不下载附件（只认文字） | `Bridge.handleIncoming` 的分支顺序 |
+| 附件下发前必须过 `stat` + 大小校验；任何单个附件失败不能拖死整轮 | `Bridge.sendAttachments` |
+| 入站附件只能落在 `FEISHU_INBOX_DIR` 里（文件名清洗、一消息一目录） | `media.ts:Inbox.destFor` / `safeFileName` |

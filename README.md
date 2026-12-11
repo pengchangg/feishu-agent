@@ -13,12 +13,14 @@
                     ├── bridge.ts   消息路由 / 串行队列 / 进度回执 / 卡片交互
                     ├── poll.ts     补漏轮询（事件没送到时用 HTTP 拉消息列表兜底）
                     ├── pi.ts       pi --mode rpc 子进程（崩溃自动重启；重启后是新会话）
+                    ├── media.ts    图片/文件收发（MEDIA: 解析 + 入站落盘 Inbox）
                     └── cards.ts    交互卡片 + 文本切分
                             │
+                            ├── prompts/media.md       "要发文件就写 MEDIA:/路径" 的系统提示
                             └── pi-extension/guard.ts  危险操作确认（ctx.ui → 飞书卡片）
 ```
 
-一轮任务的数据流：飞书消息 → 白名单校验 → 回一条「⏳ 收到」→ `prompt` → 边跑边原地刷新进度（工具步骤 + 输出尾巴）→ `agent_settled` → 结果用 markdown 消息回复（超长自动切分，代码块不切断）。
+一轮任务的数据流：飞书消息 → 白名单校验 →（图片/文件下载到本地）→ 回一条「⏳ 收到」→ `prompt` → 边跑边原地刷新进度（工具步骤 + 输出尾巴）→ `agent_settled` → 结果用 markdown 消息回复（超长自动切分，代码块不切断），结果里的 `MEDIA:/路径` 会变成真正的图片/文件消息。
 
 > 完整架构图（部署视图与信任边界、模块依赖、一轮任务时序、进度回执状态机、确认卡片往返、pi 子进程生命周期）：[`docs/architecture.md`](docs/architecture.md)。
 > 飞书应用要开哪些权限、订阅哪些事件、怎么自检： [`docs/permissions.md`](docs/permissions.md)。
@@ -39,8 +41,8 @@
    - `im:message:update`（原地刷新进度、更新卡片）
    - `im:message:readonly`（引用回复时拉被引用的那条）
    - `im:message.p2p_msg:readonly`（私聊补漏轮询）
-   - 想让**群**消息也走补漏轮询，再加 `im:message.group_msg`（不加只影响群补漏，正常对话/话题免 @/引用正文都不受影响）
-   - 如果要发图片/文件再加 `im:resource`
+   - `im:message.group_msg`（想让**群**消息也走补漏轮询才要；不加只影响群补漏，正常对话/话题免 @/引用正文都不受影响）
+   - `im:resource`（收图片/文件：下载用户发来的附件；不发媒体也建议留着，否则引用图片只能显示 `[图片]`）
 
    > 完整清单（含已授权但用不到的、事件订阅、实测状态、自检脚本）：[docs/permissions.md](docs/permissions.md)
 3. **事件订阅** → 接收方式选「**使用长连接接收事件**」，然后添加：
@@ -71,6 +73,9 @@ npm start             # 前台跑一次，确认连得上再交给 systemd
 | `OWNER_OPEN_IDS` | 谁能指挥 Agent（逗号分隔）。留空＝**首次配置模式**：只回发送者的 open_id，不执行任何任务；填好后重启才干活 |
 | `FEISHU_GROUP_ALLOWLIST` | 允许的群 `chat_id`，留空＝任意群都响应（主会话要 @ 机器人） |
 | `FEISHU_GROUP_MENTION` | 群 @ 规则：`thread`（默认）＝群里主会话要 @、**话题里的回复免 @**；`always`＝所有群消息都要 @（排错/回滚用） |
+| `FEISHU_MEDIA` | 收发图片/文件的总开关，默认 `on`；设 `off` 则既不下载入站附件，也不认 `MEDIA:` 标记（只当普通文本） |
+| `FEISHU_INBOX_DIR` | 入站附件落盘目录，默认 `~/.local/state/feishu-agent/inbox`（一条消息一个子目录） |
+| `FEISHU_INBOX_KEEP_DAYS` | 启动时清理早于 N 天的附件目录，默认 7（设 0 关闭清理） |
 | `AGENT_CWD` | Agent 干活的工作目录，默认 `~/Development/hmelab`（记忆库）：`AGENTS.md`、`MEMORY.md`、`memory/` 和 `.agents/skills` 直接成为上下文 |
 | `AGENT_SESSION_DIR` | 会话文件落盘位置，默认 `~/.local/state/feishu-agent/sessions`（只用于翻查；重启／崩溃后开新会话，不续聊） |
 | `AGENT_MODEL` | 钉死模型，`provider/id` 写法，默认 `homelab/deepseek-flash`；不填用 pi 自己的默认模型 |
@@ -108,13 +113,15 @@ journalctl --user -u feishu-agent -f
 |---|---|
 | 直接发消息 | 给 Agent 下任务 |
 | 群里发消息 | 主会话里要 `@机器人`；由这条消息延伸出的话题（thread）里可以直接回，不用再 @ |
-| 引用某条消息 + `@机器人` | 被引用那条的正文会一起交给 Agent（图片/文件/卡片用占位符），拉不到就按普通消息处理 |
+| 引用某条消息 + `@机器人` | 被引用那条的正文会一起交给 Agent；被引用的是**图片/文件**时先下载到本地再把路径带上（卡片等仍是占位符），拉不到就按普通消息处理 |
+| 发图片 / 文件给机器人（可带文字） | 附件下载到 `FEISHU_INBOX_DIR`，prompt 里给 Agent 完整的本地路径（一行一个，带大小），它能直接读图/读文件 |
 | `/help` | 用法 |
 | `/status` | 模型、是否在跑、排队数、会话文件 |
 | `/stop` | 中止当前任务 |
 | `/reset` | 清空上下文，开新会话 |
 | 危险命令弹卡片 | 点「允许 / 本会话一直允许这一类 / 拒绝」，或直接回 `允许` / `拒绝` / 数字 |
 | Agent 要一段文本输入 | 直接回一条文字即可 |
+| 让 Agent 发图片/文件 | 它在回复里写一行 `MEDIA:/绝对路径` 即可：图片按扩展名内联显示（≤10MB），其它发出可下载的文件卡片（≤30MB），一轮最多 5 个 |
 
 「在哪说就在哪回」：用户在**主会话**发消息，回执/进度/确认卡片都平铺回主会话；用户在**话题**里发消息，就整轮都待在同一个话题里（卡片不会跳到主会话去）。
 
@@ -125,13 +132,14 @@ journalctl --user -u feishu-agent -f
 - **这是给 owner 的遥控器，不是多租户服务**：白名单外的消息全部静默丢弃（含卡片点击）。话题内免 @ 也只对白名单 open_id 生效。
 - **确认 ≠ 沙箱**：guard 只按命令文本匹配，绕过去的写法（脚本文件里藏 `rm -rf`、拼接字符串）匹配不到。真要紧的隔离得靠单独用户/容器/VM。
 - `pi` 以 `pengchang` 身份跑，能碰 `pengchang` 能碰的一切；`AGENT_CWD` 只影响工具默认目录，不限制访问范围。
+- **媒体出站不限目录**：`MEDIA:/任意/路径` 都会被上传到飞书（只查“是不是普通文件”和大小）。如果不想让模型有能力往外发任意文件，就设 `FEISHU_MEDIA=off`；入站附件则只会落在 `FEISHU_INBOX_DIR` 里，文件名会清洗。
 - 飞书侧 App Secret 等价于机器人身份，泄露就换新的。
 
 ## 六、开发
 
 ```bash
 npm run typecheck          # tsc --noEmit
-npm test                   # 54 条：guard 规则、卡片结构、补漏轮询、引用正文、Bridge 全流程（假 channel + 假 pi）
+npm test                   # 75 条：guard 规则、卡片结构、补漏轮询、引用正文、媒体收发、Bridge 全流程（假 channel + 假 pi）
 ```
 
 `tests/bridge.test.ts` 用假 channel/假 pi 跑完了白名单、排队、命令分支、确认卡片、文字兜底、进程崩溃通知；真正连飞书只需要填 `.env` 后 `npm start` 验证一次。
@@ -146,6 +154,9 @@ npm test                   # 54 条：guard 规则、卡片结构、补漏轮询
 | 话题里回复没反应 | 正常应该免 @ 直接处理；没反应先看 `journalctl` 有没有 `[feishu] 收到消息 … thread=`。`FEISHU_GROUP_MENTION=always` 时话题内也要 @，改回 `thread` 后重启 |
 | 引用了消息，Agent 却说不知道引用了什么 | 引用正文要另外调 `im.v1.message.get` 去拉，缺 `im:message:readonly` 就只能降级：`journalctl` 里搜 `[quote]`。注意 `im:message.group_msg` 不管这个，它只管群消息补漏轮询 |
 | 卡片按钮点了没反应 | 后台没订阅 `card.action.trigger` 回调；先用文字「允许」 |
+| 发图片/文件给机器人，它说没看到内容 | `FEISHU_MEDIA` 是不是 `off`；`journalctl` 搜 `[media]` 看下载成败（失败会写文件 `[用户发来的图片]（下载失败…）`）。缺 `im:resource` 时下载会报 234003/99991672 |
+| 让 Agent 发图，结果只回了一段文字 | 它得在回复里单独一行写 `MEDIA:/绝对路径`（提示词已通过 `--append-system-prompt prompts/media.md` 注入）；文件不存在/超 30MB 会回一条「⚠️ 附件没发出去」；`journalctl` 搜 `[media] 发送附件失败` |
+| 启动日志里 `找不到媒体协议提示` | 部署时漏了 `prompts/` 目录（`systemd/feishu-agent.service` 跑的是仓库里的 `npm start`，正常不会漏）|
 | 确认卡片压根没出现 | 卡片跟着你说话的位置走：主会话问就看主会话，话题里问就看那个话题。`journalctl` 里搜 `[ui] 已发` 能确认卡片到底发没发出去；`journalctl` 里搜 `[ui] 已发`。日志写 `没有活动对话，自动拒绝` 说明那条 ui 请求到达时桥接没在跑任务（多半是进程刚重启/双开） |
 | 回执卡在「⏳ 处理中」不动 | 老版本 bug（收尾时在飞的那次编辑会重新排期）已在 `5f4b74b` 之后修掉；升级后 `systemctl --user restart feishu-agent` 即可 |
 | 任务一直「⏳ 收到」 | `pi` 子进程挂了会自动重启，`/status` 看状态；`journalctl` 里搜 `[pi]` |

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import type { Config } from "./config.js";
 import { errText, log } from "./log.js";
@@ -119,6 +120,14 @@ export class PiRpc extends EventEmitter {
 			];
 			if (this.cfg.pi.model) args.push("--model", this.cfg.pi.model);
 			if (this.cfg.pi.thinking) args.push("--thinking", this.cfg.pi.thinking);
+			// 把「要发文件就写 MEDIA:/路径」的约定塞进系统提示（附在主提示后面，不动用户自己的配置）。
+			if (this.cfg.feishu.media) {
+				if (fs.existsSync(this.cfg.pi.mediaPrompt)) {
+					args.push("--append-system-prompt", this.cfg.pi.mediaPrompt);
+				} else {
+					log.warn(`[pi] 找不到媒体协议提示 ${this.cfg.pi.mediaPrompt}，MEDIA: 标记只能靠模型自觉`);
+				}
+			}
 			args.push(...this.cfg.pi.extraArgs);
 
 			log.info(`[pi] spawn: ${this.cfg.pi.bin} ${args.join(" ")} (cwd=${this.cfg.pi.cwd})`);

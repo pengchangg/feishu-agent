@@ -78,6 +78,13 @@ export const config = {
 		groupAllowlist: list("FEISHU_GROUP_ALLOWLIST"),
 		/** 群消息的 @ 规则：thread = 话题里免 @（默认）；always = 所有群消息都要 @。 */
 		groupMention: choice("FEISHU_GROUP_MENTION", ["thread", "always"] as const, "thread"),
+		/** 收发图片/文件的总开关（off 时不注入系统提示、不下载、不解析 MEDIA:）。 */
+		media: choice("FEISHU_MEDIA", ["on", "off"] as const, "on") === "on",
+		/** 入站附件的落盘目录。 */
+		inboxDir:
+			optional("FEISHU_INBOX_DIR") ?? path.join(os.homedir(), ".local/state/feishu-agent/inbox"),
+		/** 启动时清理早于 N 天的附件目录。 */
+		inboxKeepDays: Number(optional("FEISHU_INBOX_KEEP_DAYS") ?? 7),
 	},
 	pi: {
 		bin: optional("AGENT_PI_BIN") ?? "pi",
@@ -89,6 +96,8 @@ export const config = {
 		guardExtension: path.resolve(import.meta.dirname, "../pi-extension/guard.ts"),
 		guardTimeoutSec: Number(optional("GUARD_TIMEOUT_SEC") ?? 300),
 		guardAllowRoots: (optional("GUARD_ALLOW_ROOTS") ?? piCwd).split(":").filter(Boolean),
+		/** 追加到系统提示里的媒体约定（仅 FEISHU_MEDIA=on 时生效）。 */
+		mediaPrompt: path.resolve(import.meta.dirname, "../prompts/media.md"),
 	},
 	poll: {
 		/** 补漏轮询间隔；设 0 关掉（飞书事件偶尔不推，关掉就只剩事件路径）。 */

@@ -128,9 +128,33 @@ export function quoteHeading(senderId: string | undefined, ctx: QuoteContext): s
 	return "其他成员";
 }
 
+/** 被引用的那条如果是图片/文件，把 file_key 挖出来，好让桥接下载成本地路径。 */
+export interface QuotedResource {
+	kind: "image" | "file";
+	fileKey: string;
+	fileName?: string;
+}
+
+export function resourceOf(item: FetchedMessage): QuotedResource | undefined {
+	const data = parseJson(item.body?.content);
+	if (item.msg_type === "image") {
+		const key = typeof data?.image_key === "string" ? data.image_key : undefined;
+		return key ? { kind: "image", fileKey: key } : undefined;
+	}
+	if (item.msg_type === "file") {
+		const key = typeof data?.file_key === "string" ? data.file_key : undefined;
+		if (!key) return undefined;
+		const name = typeof data?.file_name === "string" ? data.file_name : undefined;
+		return { kind: "file", fileKey: key, fileName: name };
+	}
+	return undefined;
+}
+
 export interface QuoteFetcherDeps {
 	/** 取一条消息（im.v1.message.get）；拿不到就返回 undefined。 */
 	getMessage?(messageId: string): Promise<FetchedMessage | undefined>;
+	/** 把被引用消息里的图片/文件落盘，返回本地路径（失败返回 undefined，不抛）。 */
+	download?(messageId: string, resource: QuotedResource): Promise<string | undefined>;
 	/** 每次调用重新取：bot 身份是连上之后才有的，测试里也要能改。 */
 	context(): QuoteContext;
 }
@@ -155,8 +179,11 @@ export class QuoteFetcher {
 			if (item && !item.deleted) {
 				const heading = `[引用 · ${quoteHeading(item.sender?.id, this.deps.context())}]`;
 				const text = messageToText(item).trim();
-				block = text ? `${heading}\n${text}` : heading;
-				log.debug(`[quote] 取到被引用消息 ${messageId}：${text.length} 字`);
+				const resource = resourceOf(item);
+				const saved = resource ? await this.deps.download?.(messageId, resource) : undefined;
+				const body = saved ? `${text} ${saved}`.trim() : text;
+				block = body ? `${heading}\n${body}` : heading;
+				log.debug(`[quote] 取到被引用消息 ${messageId}：${text.length} 字${saved ? `，附件 ${saved}` : ""}`);
 			}
 		} catch (error) {
 			const key = errorKey(error);

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { Bridge, type LarkLike } from "../src/bridge.ts";
 import type { Config } from "../src/config.ts";
@@ -10,7 +13,17 @@ setLogLevel("error");
 const OWNER = "ou_owner";
 const OWNER_CFG = {
 	envFile: "/tmp/test.env",
-	feishu: { appId: "cli_x", appSecret: "s", domain: "feishu", ownerOpenIds: [OWNER], groupAllowlist: [] },
+	feishu: {
+		appId: "cli_x",
+		appSecret: "s",
+		domain: "feishu",
+		ownerOpenIds: [OWNER],
+		groupAllowlist: [],
+		groupMention: "thread",
+		media: true,
+		inboxDir: "/tmp/feishu-inbox-test",
+		inboxKeepDays: 7,
+	},
 	pi: {
 		bin: "pi",
 		cwd: "/tmp",
@@ -19,6 +32,7 @@ const OWNER_CFG = {
 		guardExtension: "/tmp/guard.ts",
 		guardTimeoutSec: 300,
 		guardAllowRoots: ["/tmp"],
+		mediaPrompt: "/tmp/media.md",
 	},
 	logLevel: "error",
 } as unknown as Config;
@@ -39,6 +53,11 @@ class FakeChannel implements LarkLike {
 	};
 	quoteError: any = undefined;
 	quoteCalls: string[] = [];
+	/** `messageResource.get` 的调用记录 / 失败模拟。 */
+	resourceCalls: { messageId: string; fileKey: string; type: string }[] = [];
+	resourceError: any = undefined;
+	/** 下载资源时返回的响应头（用来测按 content-type 猜扩展名）。 */
+	resourceHeaders: Record<string, string> = {};
 	/** 模拟飞书单条消息编辑上限：编辑第 N+1 次时抛“不能再编辑”错误。默认 Infinity 不抛。 */
 	editLimit = Infinity;
 	/** 模拟编辑接口的延迟（毫秒），用来造出“收尾时还有一次编辑在飞”的场景。 */
@@ -83,10 +102,24 @@ class FakeChannel implements LarkLike {
 		im: {
 			v1: {
 				message: {
-					get: async ({ path }: any) => {
-						this.quoteCalls.push(path.message_id);
+					get: async ({ path: p }: any) => {
+						this.quoteCalls.push(p.message_id);
 						if (this.quoteError) throw this.quoteError;
 						return { data: { items: this.quoted ? [this.quoted] : [] } };
+					},
+				},
+				messageResource: {
+					get: async ({ params, path: p }: any) => {
+						this.resourceCalls.push({ messageId: p.message_id, fileKey: p.file_key, type: params?.type });
+						if (this.resourceError) throw this.resourceError;
+						return {
+							headers: this.resourceHeaders,
+							writeFile: async (dest: string) => {
+								fs.mkdirSync(path.dirname(dest), { recursive: true });
+								fs.writeFileSync(dest, "fake-binary-content");
+								return dest;
+							},
+						};
 					},
 				},
 			},
@@ -99,6 +132,16 @@ class FakeChannel implements LarkLike {
 
 	markdowns(): string[] {
 		return this.sent.filter((m) => typeof m.content.markdown === "string").map((m) => m.content.markdown);
+	}
+
+	/** 发出去了哪些图片（内容是本地路径）。 */
+	images(): string[] {
+		return this.sent.filter((m) => m.content?.image).map((m) => m.content.image.source);
+	}
+
+	/** 发出去了哪些文件。 */
+	files(): { source: string; fileName?: string }[] {
+		return this.sent.filter((m) => m.content?.file).map((m) => m.content.file);
 	}
 
 	cards(): any[] {
@@ -165,13 +208,18 @@ function message(content: string, senderId = OWNER) {
 	return { chatId: "oc_chat", messageId: "om_1", senderId, content } as any;
 }
 
-async function mount(options: { nextRun?: FakePi["nextRun"] } = {}) {
+async function mount(options: { nextRun?: FakePi["nextRun"]; media?: boolean } = {}) {
 	const channel = new FakeChannel();
 	const pi = new FakePi();
 	if (options.nextRun) pi.nextRun = options.nextRun;
-	const bridge = new Bridge(OWNER_CFG, pi, channel);
+	const inboxDir = fs.mkdtempSync(path.join(os.tmpdir(), "feishu-inbox-"));
+	const cfg = {
+		...OWNER_CFG,
+		feishu: { ...OWNER_CFG.feishu, media: options.media ?? true, inboxDir },
+	} as unknown as Config;
+	const bridge = new Bridge(cfg, pi, channel);
 	await bridge.start();
-	return { channel, pi, bridge };
+	return { channel, pi, bridge, inboxDir, cfg };
 }
 
 test("非白名单用户的消息被静默忽略", async () => {
@@ -556,4 +604,221 @@ test("首次配置模式：白名单为空时只回 open_id，不执行任务", 
 	const reply = channel.texts().join("\n");
 	assert.match(reply, /ou_newbie/, "应把 open_id 回给发送者");
 	assert.match(reply, /OWNER_OPEN_IDS/);
+});
+
+// ── 图片 / 文件（FEISHU_MEDIA） ─────────────────────────────
+
+function mediaMessage(opts: {
+	messageId: string;
+	content: string;
+	resources: any[];
+	replyToMessageId?: string;
+}) {
+	return {
+		chatId: "oc_chat",
+		messageId: opts.messageId,
+		senderId: OWNER,
+		content: opts.content,
+		resources: opts.resources,
+		...(opts.replyToMessageId ? { replyToMessageId: opts.replyToMessageId } : {}),
+	} as any;
+}
+
+test("入站图片：下载到 inbox，prompt 里给本地路径，占位符不进 prompt", async () => {
+	const { channel, pi, inboxDir } = await mount();
+	channel.emit(
+		"message",
+		mediaMessage({
+			messageId: "om_img",
+			content: "![image](img_v2_abc)",
+			resources: [{ type: "image", fileKey: "img_v2_abc" }],
+		}),
+	);
+	await tick(60);
+
+	assert.equal(pi.runs.length, 1, "纯图片也要跑任务");
+	const prompt = pi.runs[0]!;
+	assert.match(prompt, /\[用户发来的图片\] \S+/);
+	assert.ok(!prompt.includes("img_v2_abc"), "飞书的 key 占位符应被清掉");
+	const saved = /\[用户发来的图片\] (\S+)/.exec(prompt)![1]!;
+	assert.ok(saved.startsWith(inboxDir), `应落在 inbox：${saved}`);
+	assert.ok(fs.existsSync(saved), "文件应真的写到磁盘");
+	assert.deepEqual(channel.resourceCalls, [{ messageId: "om_img", fileKey: "img_v2_abc", type: "image" }]);
+});
+
+test("入站图片没有文件名时按 content-type 定扩展名（jpeg 不能存成 .png）", async () => {
+	const { channel, pi } = await mount();
+	channel.resourceHeaders = { "content-type": "image/jpeg" };
+	channel.emit(
+		"message",
+		mediaMessage({
+			messageId: "om_jpg",
+			content: "![image](img_v2_jpg)",
+			resources: [{ type: "image", fileKey: "img_v2_jpg" }],
+		}),
+	);
+	await tick(60);
+
+	const saved = /\[用户发来的图片\] (\S+)/.exec(pi.runs[0]!)?.[1];
+	assert.ok(saved?.endsWith(".jpg"), `应是 .jpg：${saved}`);
+});
+
+test("入站文件 + 文字：原话和文件路径都在 prompt 里", async () => {
+	const { channel, pi } = await mount();
+	channel.emit(
+		"message",
+		mediaMessage({
+			messageId: "om_file",
+			content: '看下这个 <file key="file_v2_1" name="报表.pdf"/>',
+			resources: [{ type: "file", fileKey: "file_v2_1", fileName: "报表.pdf" }],
+		}),
+	);
+	await tick(60);
+
+	const prompt = pi.runs[0]!;
+	assert.match(prompt, /^看下这个/);
+	assert.match(prompt, /\[用户发来的文件\] .*报表\.pdf \(\d+ B\)/);
+	assert.equal(channel.resourceCalls[0]?.type, "file");
+});
+
+test("入站附件下载失败：任务照常跑，prompt 里说明失败", async () => {
+	const { channel, pi } = await mount();
+	channel.resourceError = { code: 234043, msg: "no resource" };
+	channel.emit(
+		"message",
+		mediaMessage({
+			messageId: "om_fail",
+			content: "这图里是什么",
+			resources: [{ type: "image", fileKey: "img_bad" }],
+		}),
+	);
+	await tick(60);
+
+	assert.equal(pi.runs.length, 1);
+	assert.match(pi.runs[0]!, /这图里是什么/);
+	assert.match(pi.runs[0]!, /\[用户发来的图片\]（下载失败/);
+});
+
+test("出站 MEDIA: 图片 → 图片消息，正文不带标记", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "feishu-out-"));
+	const file = path.join(dir, "chart.png");
+	fs.writeFileSync(file, "png-bytes");
+	const { channel } = await mount({ nextRun: async () => result(`图好了\nMEDIA:${file}`) });
+
+	channel.emit("message", message("画个图"));
+	await tick(80);
+
+	assert.deepEqual(channel.images(), [file]);
+	const markdown = channel.markdowns().join("\n");
+	assert.ok(!markdown.includes("MEDIA:"), "MEDIA: 标记应被删掉");
+	assert.match(markdown, /图好了/);
+});
+
+test("出站 MEDIA: 非图片 → 文件消息，带上原文件名", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "feishu-out-"));
+	const file = path.join(dir, "报表.pdf");
+	fs.writeFileSync(file, "pdf-bytes");
+	const { channel } = await mount({ nextRun: async () => result(`MEDIA:${file}`) });
+
+	channel.emit("message", message("导出报表"));
+	await tick(80);
+
+	const files = channel.files();
+	assert.equal(files.length, 1);
+	assert.equal(files[0]!.source, file);
+	assert.equal(files[0]!.fileName, "报表.pdf");
+	// 只有附件时不该再补一条「没有文字输出」
+	assert.ok(!channel.markdowns().some((m) => /没有文字输出/.test(m)));
+});
+
+test("出站 MEDIA: 文件不存在 → 明确提示失败", async () => {
+	const { channel } = await mount({ nextRun: async () => result("MEDIA:/nope/missing.png") });
+
+	channel.emit("message", message("发个图"));
+	await tick(80);
+
+	assert.equal(channel.images().length, 0);
+	assert.ok(
+		channel.texts().some((t) => /附件没发出去/.test(t)),
+		"应提示附件失败",
+	);
+	assert.ok(!channel.markdowns().some((m) => /没有文字输出/.test(m)));
+});
+
+test("引用图片：把被引用的图下载后一起喂给 Agent", async () => {
+	const { channel, pi } = await mount();
+	channel.quoted = {
+		message_id: "om_parent",
+		msg_type: "image",
+		body: { content: JSON.stringify({ image_key: "img_quoted" }) },
+		sender: { id: OWNER, id_type: "open_id" },
+	};
+	channel.emit(
+		"message",
+		mediaMessage({
+			messageId: "om_reply",
+			content: "这图啥意思",
+			resources: [],
+			replyToMessageId: "om_parent",
+		}),
+	);
+	await tick(80);
+
+	const prompt = pi.runs[0]!;
+	assert.match(prompt, /\[引用 · 你\]\n\[图片\] \S+/, "引用块里应带上下载后的路径");
+	assert.match(prompt, /这图啥意思/);
+	assert.equal(channel.resourceCalls[0]?.messageId, "om_parent");
+});
+
+test("确认/命令消息里带的附件不下载，也不污染确认分支", async () => {
+	const { channel, pi } = await mount({
+		nextRun: async () => {
+			pi.emit("ui_request", { id: "ui_m", method: "confirm", title: "确认", message: "rm -rf x", timeout: 300000 });
+			await tick(150);
+			return result("done");
+		},
+	});
+
+	channel.emit("message", message("删掉临时目录"));
+	await tick(50);
+	channel.emit(
+		"message",
+		mediaMessage({ messageId: "om_allow", content: "允许", resources: [{ type: "image", fileKey: "img_x" }] }),
+	);
+	await tick(50);
+
+	assert.deepEqual(channel.resourceCalls, [], "确认回复不该触发下载");
+	assert.ok(pi.responses.some((r) => r.id === "ui_m" && r.confirmed === true));
+
+	channel.emit(
+		"message",
+		mediaMessage({ messageId: "om_cmd", content: "/status", resources: [{ type: "file", fileKey: "f1" }] }),
+	);
+	await tick(50);
+	assert.deepEqual(channel.resourceCalls, [], "命令不该触发下载");
+	assert.match(channel.markdowns().join("\n"), /Agent 状态/);
+});
+
+test("FEISHU_MEDIA=off：不下载附件，也不解析 MEDIA: 标记", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "feishu-out-"));
+	const file = path.join(dir, "a.png");
+	fs.writeFileSync(file, "x");
+	const { channel, pi } = await mount({
+		media: false,
+		nextRun: async () => result(`结果\nMEDIA:${file}`),
+	});
+
+	channel.emit(
+		"message",
+		mediaMessage({ messageId: "om_off", content: "![image](img_1)", resources: [{ type: "image", fileKey: "img_1" }] }),
+	);
+	await tick(60);
+	assert.equal(pi.runs.length, 0, "关掉后纯图片没有文字，不该跑任务");
+	assert.ok(channel.texts().some((t) => /没有可处理的内容/.test(t)));
+	assert.deepEqual(channel.resourceCalls, []);
+
+	channel.emit("message", message("跑个任务"));
+	await tick(80);
+	assert.equal(channel.images().length, 0);
+	assert.match(channel.markdowns().join("\n"), /MEDIA:/, "关掉后原样当文本");
 });
