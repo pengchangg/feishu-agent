@@ -140,6 +140,7 @@ journalctl --user -u feishu-agent -f
 ```bash
 npm run typecheck          # tsc --noEmit
 npm test                   # 77 条：guard 规则、卡片结构、补漏轮询、引用正文、媒体收发、Bridge 全流程（假 channel + 假 pi）
+node scripts/probe-vision.mjs   # 探测本机哪些模型真能看图（只读，14 个候选逐个发测试图）
 ```
 
 `tests/bridge.test.ts` 用假 channel/假 pi 跑完了白名单、排队、命令分支、确认卡片、文字兜底、进程崩溃通知；真正连飞书只需要填 `.env` 后 `npm start` 验证一次。
@@ -154,7 +155,7 @@ npm test                   # 77 条：guard 规则、卡片结构、补漏轮询
 | 话题里回复没反应 | 正常应该免 @ 直接处理；没反应先看 `journalctl` 有没有 `[feishu] 收到消息 … thread=`。`FEISHU_GROUP_MENTION=always` 时话题内也要 @，改回 `thread` 后重启 |
 | 引用了消息，Agent 却说不知道引用了什么 | 引用正文要另外调 `im.v1.message.get` 去拉，缺 `im:message:readonly` 就只能降级：`journalctl` 里搜 `[quote]`。注意 `im:message.group_msg` 不管这个，它只管群消息补漏轮询 |
 | 卡片按钮点了没反应 | 后台没订阅 `card.action.trigger` 回调；先用文字「允许」 |
-| 发图片/文件给机器人，它说没看到内容 | `FEISHU_MEDIA` 是不是 `off`；`journalctl` 搜 `[media]` 看下载成败（失败会写文件 `[用户发来的图片]（下载失败…）`）。缺 `im:resource` 时下载会报 234003/99991672 |
+| 发图片/文件给机器人，它说没看到内容 | 先分两层：`journalctl` 搜 `[media]` 看文件有没有落盘（下载失败会写 `[用户发来的图片]（下载失败…）`，缺 `im:resource` 报 234003/99991672）；落盘了还看不到，就是模型/元数据问题——跑 `node scripts/probe-vision.mjs` 确认模型真能看图，再看 `~/.pi/agent/models.json` 里该模型 `input` 有没有 `"image"`（pi 只在这个字段含 image 时才会把图发给模型，缺了就只剩一句 `Read image file [image/jpeg]`）。换模型改 `.env` 的 `AGENT_MODEL` |
 | 让 Agent 发图，结果只回了一段文字 | 它得在回复里单独一行写 `MEDIA:/绝对路径`（提示词已通过 `--append-system-prompt prompts/media.md` 注入）；文件不存在/超 30MB 会回一条「⚠️ 附件没发出去」；`journalctl` 搜 `[media] 发送附件失败` |
 | 启动日志里 `找不到媒体协议提示` | 部署时漏了 `prompts/` 目录（`systemd/feishu-agent.service` 跑的是仓库里的 `npm start`，正常不会漏）|
 | 确认卡片压根没出现 | 卡片跟着你说话的位置走：主会话问就看主会话，话题里问就看那个话题。`journalctl` 里搜 `[ui] 已发` 能确认卡片到底发没发出去；`journalctl` 里搜 `[ui] 已发`。日志写 `没有活动对话，自动拒绝` 说明那条 ui 请求到达时桥接没在跑任务（多半是进程刚重启/双开） |

@@ -264,3 +264,4 @@ stateDiagram-v2
 | 确认/命令消息不下载附件（只认文字） | `Bridge.handleIncoming` 的分支顺序 |
 | 附件下发前必须过 `stat` + 大小校验；任何单个附件失败不能拖死整轮 | `Bridge.sendAttachments` |
 | 入站附件只能落在 `FEISHU_INBOX_DIR` 里（文件名清洗、一消息一目录） | `media.ts:Inbox.destFor` / `safeFileName` |
+| 模型能「看到」图片的前提是 `~/.pi/agent/models.json` 里该模型 `input` 含 `image`（pi 客户端据此决定是否发 `image_url`） | `scripts/probe-vision.mjs` 探测 |
