@@ -76,9 +76,9 @@ function textOf(item: ListedMessage): string {
 	}
 }
 
-/** 图片/文件消息里的 file_key（列表接口的 body 没被 SDK 归一化，得自己拆）。 */
+/** 图片/文件/语音消息里的 file_key（列表接口的 body 没被 SDK 归一化，得自己拆）。 */
 function resourcesOf(item: ListedMessage): NormalizedMessage["resources"] {
-	if (item.msg_type !== "image" && item.msg_type !== "file") return [];
+	if (item.msg_type !== "image" && item.msg_type !== "file" && item.msg_type !== "audio") return [];
 	const raw = item.body?.content;
 	if (!raw) return [];
 	try {
@@ -86,6 +86,10 @@ function resourcesOf(item: ListedMessage): NormalizedMessage["resources"] {
 		const key = item.msg_type === "image" ? parsed.image_key : parsed.file_key;
 		if (typeof key !== "string" || !key) return [];
 		if (item.msg_type === "image") return [{ type: "image", fileKey: key }];
+		if (item.msg_type === "audio") {
+			const durationMs = typeof parsed.duration === "number" ? parsed.duration : undefined;
+			return [{ type: "audio", fileKey: key, durationMs }];
+		}
 		const fileName = typeof parsed.file_name === "string" ? parsed.file_name : undefined;
 		return [{ type: "file", fileKey: key, fileName }];
 	} catch {
@@ -128,7 +132,7 @@ export function toNormalized(
 ): NormalizedMessage | undefined {
 	if (!item.message_id || !item.chat_id) return undefined;
 	if (item.deleted) return undefined;
-	const isMedia = item.msg_type === "image" || item.msg_type === "file";
+	const isMedia = item.msg_type === "image" || item.msg_type === "file" || item.msg_type === "audio";
 	if (item.msg_type !== "text" && !isMedia) return undefined;
 	const senderType = item.sender?.sender_type;
 	if (senderType && senderType !== "user") return undefined;

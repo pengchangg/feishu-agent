@@ -98,6 +98,31 @@ export const config = {
 		guardAllowRoots: (optional("GUARD_ALLOW_ROOTS") ?? piCwd).split(":").filter(Boolean),
 		/** 追加到系统提示里的媒体约定（仅 FEISHU_MEDIA=on 时生效）。 */
 		mediaPrompt: path.resolve(import.meta.dirname, "../prompts/media.md"),
+		/** 启动/崩溃重启时自动续上最近的会话。 */
+		resume: choice("AGENT_RESUME", ["on", "off"] as const, "on") === "on",
+		/** 运行期覆盖（模型/思考强度/工作目录/会话文件）的落盘位置。 */
+		stateFile:
+			optional("AGENT_STATE_FILE") ?? path.join(os.homedir(), ".local/state/feishu-agent/runtime.json"),
+	},
+	asr: {
+		/** 本地转写命令模板；{input} 会被替换为音频路径，缺省则追加到末尾。 */
+		cmd: optional("AGENT_ASR_CMD"),
+		/** OpenAI 兼容 /audio/transcriptions 的完整地址。 */
+		url: optional("AGENT_ASR_URL"),
+		apiKey: optional("AGENT_ASR_API_KEY"),
+		model: optional("AGENT_ASR_MODEL") ?? "whisper-1",
+		lang: optional("AGENT_ASR_LANG"),
+		timeoutSec: Number(optional("AGENT_ASR_TIMEOUT_SEC") ?? 120),
+		ffmpegBin: optional("AGENT_FFMPEG_BIN") ?? "ffmpeg",
+	},
+	schedule: {
+		/** 定时任务持久化文件。 */
+		file:
+			optional("FEISHU_SCHEDULE_FILE") ?? path.join(os.homedir(), ".local/state/feishu-agent/schedules.json"),
+		/** 调度器 tick 间隔。 */
+		tickMs: Number(optional("FEISHU_SCHEDULE_TICK_MS") ?? 30000),
+		/** 停机错过后仍在宽限期内就补跑，超过则跳过。 */
+		graceMs: Number(optional("FEISHU_SCHEDULE_GRACE_MS") ?? 300000),
 	},
 	poll: {
 		/** 补漏轮询间隔；设 0 关掉（飞书事件偶尔不推，关掉就只剩事件路径）。 */

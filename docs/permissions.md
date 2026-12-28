@@ -1,6 +1,6 @@
 # 飞书应用权限清单（feishu-agent 当前运行所需）
 
-> 适用版本：本仓库 `main`（含「话题免 @」「引用正文」「图片/文件收发」）。
+> 适用版本：本仓库 `main`（含「话题免 @」「引用正文」「图片/文件/语音收发」「会话恢复」「定时任务」）。
 > 数据来源：2026-12-11 用 `application.v6.app_versions` 拉取的线上版本真实授权列表 + 本机实测。
 > 应用：`cli_aa53398758b9dc02`，线上版本 `1.0.0`（`oav_306f16a8289971a15cd4a50066ff88b4`）
 
@@ -27,7 +27,7 @@
 | `im:message:update` | 更新消息 | 原地刷新进度回执（`message.update`）、点击后改写卡片（`message.patch`） | 每条进度只能重发新消息，飞书 20 次编辑额度也白搭；卡片点完状态不更新 |
 | `im:message:readonly` | 获取单聊、群组历史消息 | 引用回复时拉被引用那条（`message.get`） | 引用块静默降级：任务照跑，但 Agent 看不到被引用的内容 |
 | `im:message.p2p_msg:readonly` | 读取用户发给机器人的单聊消息（历史权限） | 私聊补漏轮询（`message.list`，`container_id_type=chat`） | 私聊事件丢一条就真丢（无兜底路径） |
-| `im:resource` | 获取与上传图片或文件资源 | 入站：下载用户发来的图片/文件（`messageResource.get`）；出站：上传图片/文件（`image.create` / `file.create`） | 图片/文件收不到、也发不出去（引用图片只剩 `[图片]`）；缺了会报 234003 / 99991672 |
+| `im:resource` | 获取与上传图片或文件资源 | 入站：下载用户发来的图片/文件/语音（`messageResource.get`，语音下载时 `type` 用 `file`）；出站：上传图片/文件（`image.create` / `file.create`） | 图片/文件/语音收不到、也发不出去（引用图片只剩 `[图片]`）；缺了会报 234003 / 99991672 |
 
 > 说明：`im:message`（获取与发送单聊、群组消息）是较老的聚合权限，本应用历史上也授了。新应用可以只按上表逐项申请；若已授 `im:message`，发送/编辑一般也能覆盖，但**编辑与补漏仍建议显式申请上表项**，避免后台改权限组时被动失效。
 
@@ -82,7 +82,7 @@
 | 拉单条消息（引用） | `GET im/v1/messages/:id` | ✅ 正常，**群里的消息也能读** |
 | 列私聊消息（补漏） | `GET im/v1/messages?container_id=oc_664d…` | ✅ 正常 |
 | 列群消息（补漏） | `GET im/v1/messages?container_id=oc_3874…` | ❌ `230027 Lack of necessary permissions, ext=need scope: im:message.group_msg` |
-| 下载消息里的资源 | `GET im/v1/messages/:id/resources/:key?type=image\|file` | ✅ 正常（`im:resource`）；只收 ≤100MB，合并转发/卡片内的资源报 `234043` |
+| 下载消息里的资源 | `GET im/v1/messages/:id/resources/:key?type=image\|file` | ✅ 正常（`im:resource`）；语音消息也走 `type=file`；只收 ≤100MB，合并转发/卡片内的资源报 `234043` |
 
 结论：**引用正文不需要 `im:message.group_msg`**（`message.get` 只读单条，走的是 `im:message:readonly`）；`im:message.group_msg` 只解决「群消息事件丢了靠轮询补」这一条路径。
 

@@ -24,6 +24,12 @@ const CONTENT_TYPE_EXT: Record<string, string> = {
 	"text/plain": ".txt",
 	"application/zip": ".zip",
 	"application/json": ".json",
+	"audio/ogg": ".ogg",
+	"audio/opus": ".opus",
+	"audio/mpeg": ".mp3",
+	"audio/wav": ".wav",
+	"audio/x-wav": ".wav",
+	"audio/mp4": ".m4a",
 };
 
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -32,7 +38,7 @@ export const MAX_FILE_BYTES = 30 * 1024 * 1024;
 export const MAX_ATTACHMENTS = 5;
 
 export interface MediaRef {
-	kind: "image" | "file";
+	kind: "image" | "file" | "audio";
 	/** 落盘后的绝对路径；下载失败时为空。 */
 	path?: string;
 	/** 字节数，用于在 prompt 里标一下大小。 */
@@ -41,6 +47,10 @@ export interface MediaRef {
 	name?: string;
 	/** 下载/保存失败的原因（给日志和 prompt 用）。 */
 	error?: string;
+	/** 语音转写结果（仅 audio 使用）。 */
+	transcript?: string;
+	/** 语音转写失败的原因。 */
+	transcriptError?: string;
 }
 
 /** `~/x` → `/home/you/x`；其它原样返回。 */
@@ -80,6 +90,7 @@ export function stripMediaPlaceholders(text: string): string {
 	return text
 		.replace(/!\[[^\]]*\]\((?![a-z][a-z0-9+.-]*:\/|\/)[^)]*\)/gi, " ")
 		.replace(/<file\b[^>]*\/>/g, " ")
+		.replace(/<audio\b[^>]*\/?>/g, " ")
 		.replace(/[ \t]+/g, " ")
 		.split(/\r?\n/)
 		.map((line) => line.trim())
@@ -148,12 +159,16 @@ export function parseOutbound(text: string, limit = MAX_ATTACHMENTS): OutboundPl
 export function mediaBlock(refs: MediaRef[]): string {
 	const lines: string[] = [];
 	for (const ref of refs) {
-		const label = ref.kind === "image" ? "图片" : "文件";
+		const label = ref.kind === "image" ? "图片" : ref.kind === "audio" ? "语音" : "文件";
 		if (ref.path) {
 			const size = ref.size ? ` (${formatBytes(ref.size)})` : "";
 			lines.push(`[用户发来的${label}] ${ref.path}${size}`);
 		} else {
 			lines.push(`[用户发来的${label}]（下载失败${ref.error ? `：${ref.error}` : ""}）`);
+		}
+		if (ref.kind === "audio") {
+			if (ref.transcript) lines.push(`语音转写：${ref.transcript}`);
+			else if (ref.transcriptError) lines.push(`（语音转写失败：${ref.transcriptError}）`);
 		}
 	}
 	return lines.join("\n");
@@ -197,9 +212,19 @@ export class Inbox {
 	}
 
 	/** 生成落盘路径并建好目录（调用方随后 writeFile 到这里）。 */
-	destFor(messageId: string, index: number, ref: { kind: "image" | "file"; fileName?: string; contentType?: string }): string {
+	destFor(
+		messageId: string,
+		index: number,
+		ref: { kind: "image" | "file" | "audio"; fileName?: string; contentType?: string },
+	): string {
 		const dir = this.dirFor(messageId);
 		fs.mkdirSync(dir, { recursive: true });
+		if (ref.kind === "audio") {
+			const ext = extFromContentType(ref.contentType) ?? ".ogg";
+			const fallback = `audio${ext}`;
+			const name = safeFileName(ref.fileName, fallback) || fallback;
+			return path.join(dir, `${index}_${name}`);
+		}
 		const fallbackExt = extFromContentType(ref.contentType) ?? (ref.kind === "image" ? ".png" : ".bin");
 		const fallback = `${ref.kind === "image" ? "image" : "file"}${fallbackExt}`;
 		const name = safeFileName(ref.fileName, fallback) || fallback;

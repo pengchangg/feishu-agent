@@ -12,15 +12,20 @@
 飞书 App ──WS──> src/index.ts
                     ├── bridge.ts   消息路由 / 串行队列 / 进度回执 / 卡片交互
                     ├── poll.ts     补漏轮询（事件没送到时用 HTTP 拉消息列表兜底）
-                    ├── pi.ts       pi --mode rpc 子进程（崩溃自动重启；重启后是新会话）
-                    ├── media.ts    图片/文件收发（MEDIA: 解析 + 入站落盘 Inbox）
+                    ├── pi.ts       pi --mode rpc 子进程（崩溃自动重启；可恢复历史会话）
+                    ├── media.ts    图片/文件/语音收发（MEDIA: 解析 + 入站落盘 Inbox）
+                    ├── sessions.ts 历史会话扫描/恢复（/sessions、/resume）
+                    ├── runtime.ts  运行期模型/思考强度/工作目录覆盖（落盘 runtime.json）
+                    ├── asr.ts      语音转写（本地命令或 OpenAI 兼容 HTTP）
+                    ├── cron.ts     5 字段 cron 解析与下次触发时间
+                    ├── schedule.ts 定时任务存储与调度器（/schedule）
                     └── cards.ts    交互卡片 + 文本切分
                             │
                             ├── prompts/media.md       "要发文件就写 MEDIA:/路径" 的系统提示
                             └── pi-extension/guard.ts  危险操作确认（ctx.ui → 飞书卡片）
 ```
 
-一轮任务的数据流：飞书消息 → 白名单校验 →（图片/文件下载到本地）→ 回一条「⏳ 收到」→ `prompt` → 边跑边原地刷新进度（工具步骤 + 输出尾巴）→ `agent_settled` → 结果用 markdown 消息回复（超长自动切分，代码块不切断），结果里的 `MEDIA:/路径` 会变成真正的图片/文件消息。
+一轮任务的数据流：飞书消息 → 白名单校验 →（图片/文件/语音下载到本地，语音按需转写）→ 回一条「⏳ 收到」→ `prompt` → 边跑边原地刷新进度（工具步骤 + 输出尾巴）→ `agent_settled` → 结果用 markdown 消息回复（超长自动切分，代码块不切断），结果里的 `MEDIA:/路径` 会变成真正的图片/文件消息。
 
 > 完整架构图（部署视图与信任边界、模块依赖、一轮任务时序、进度回执状态机、确认卡片往返、pi 子进程生命周期）：[`docs/architecture.md`](docs/architecture.md)。
 > 飞书应用要开哪些权限、订阅哪些事件、怎么自检： [`docs/permissions.md`](docs/permissions.md)。
@@ -77,8 +82,20 @@ npm start             # 前台跑一次，确认连得上再交给 systemd
 | `FEISHU_INBOX_DIR` | 入站附件落盘目录，默认 `~/.local/state/feishu-agent/inbox`（一条消息一个子目录） |
 | `FEISHU_INBOX_KEEP_DAYS` | 启动时清理早于 N 天的附件目录，默认 7（设 0 关闭清理） |
 | `AGENT_CWD` | Agent 干活的工作目录，默认 `~/Development/hmelab`（记忆库）：`AGENTS.md`、`MEMORY.md`、`memory/` 和 `.agents/skills` 直接成为上下文 |
-| `AGENT_SESSION_DIR` | 会话文件落盘位置，默认 `~/.local/state/feishu-agent/sessions`（只用于翻查；重启／崩溃后开新会话，不续聊） |
-| `AGENT_MODEL` | 钉死模型，`provider/id` 写法，默认 `homelab/deepseek-flash`；不填用 pi 自己的默认模型 |
+| `AGENT_SESSION_DIR` | 会话文件落盘位置，默认 `~/.local/state/feishu-agent/sessions`（`/sessions`、`/resume` 从这里找；重启默认续最近会话） |
+| `AGENT_RESUME` | 启动/崩溃重启后是否续最近会话，默认 `on`；设 `off` 则每次开新会话（仍可 `/resume` 手动恢复） |
+| `AGENT_STATE_FILE` | 运行期状态文件，默认 `~/.local/state/feishu-agent/runtime.json`，保存 `/model`、`/thinking`、`/cwd` 的覆盖 |
+| `AGENT_MODEL` | 钉死默认模型，`provider/id` 写法，默认 `homelab/deepseek-flash`；不填用 pi 自己的默认模型；`/model reset` 回到这里 |
+| `AGENT_ASR_CMD` | 本地语音转写命令（对下载的音频执行，支持 `{input}` 占位符；非 wav 先尝试 `AGENT_FFMPEG_BIN` 转 16k 单声道 wav） |
+| `AGENT_ASR_URL` | OpenAI 兼容转写接口，如 `https://api.openai.com/v1/audio/transcriptions`；同时配了 CMD 和 URL 时先本地、失败回退 HTTP |
+| `AGENT_ASR_API_KEY` | HTTP 转写接口的 Bearer token（可选） |
+| `AGENT_ASR_MODEL` | HTTP 转写的 `model` 字段，默认 `whisper-1` |
+| `AGENT_ASR_LANG` | HTTP 转写的 `language` 字段（可选） |
+| `AGENT_ASR_TIMEOUT_SEC` | 单条语音转写超时秒数，默认 120 |
+| `AGENT_FFMPEG_BIN` | ffmpeg 可执行文件，默认 `ffmpeg` |
+| `FEISHU_SCHEDULE_FILE` | 定时任务落盘文件，默认 `~/.local/state/feishu-agent/schedules.json` |
+| `FEISHU_SCHEDULE_TICK_MS` | 定时任务扫描间隔毫秒，默认 30000 |
+| `FEISHU_SCHEDULE_GRACE_MS` | 错过触发的宽限毫秒，默认 300000；超过记 `missed` 不补跑 |
 | `GUARD_TIMEOUT_SEC` | 确认超时秒数（默认 300，超时按拒绝） |
 | `GUARD_ALLOW_ROOTS` | 允许直接写、不用确认的根目录（冒号分隔，默认跟随 `AGENT_CWD`；这里默认放宽到整个 `~/Development`） |
 | `FEISHU_POLL_MS` | 补漏轮询间隔（毫秒，默认 15000；设 `0` 关掉，就只剩事件推送） |
@@ -91,7 +108,7 @@ npm start             # 前台跑一次，确认连得上再交给 systemd
 
 - 工作目录 = `~/Development/hmelab`，所以“我上次改了什么”“按记忆规则来”这类话它能直接接上：项目指令（`AGENTS.md`）和记忆索引（`MEMORY.md`）由 `pi` 自动加载。
 - 模型 = `homelab/deepseek-flash`（`~/.pi/agent/models.json` 里 `homelab` provider 的 `deepseek-flash`；该网关的 apiKey 是占位值，不需要真密钥）。`/status` 里能看到 `provider/id`。
-- 换模型：改 `.env` 的 `AGENT_MODEL` 后 `systemctl --user restart feishu-agent`；换目录同理改 `AGENT_CWD`。
+- 运行期切换：聊天里发 `/model <provider/model>`、`/thinking <级别>`、`/cwd <目录>`，会落盘到 `AGENT_STATE_FILE`，重启后保留；`/model reset` 回到 `AGENT_MODEL`。`/cwd` 只允许 `GUARD_ALLOW_ROOTS` 内的目录，且会开新会话。
 
 ## 三、跑成常驻服务
 
@@ -119,6 +136,15 @@ journalctl --user -u feishu-agent -f
 | `/status` | 模型、是否在跑、排队数、会话文件 |
 | `/stop` | 中止当前任务 |
 | `/reset` | 清空上下文，开新会话 |
+| `/sessions` | 列出当前工作目录的历史会话（序号、时间、名称、摘要） |
+| `/resume <序号\|id 前缀\|路径>` | 恢复指定会话继续聊（有任务在跑时先 `/stop`） |
+| `/model [provider/model\|短名\|reset]` | 查看/切换模型；不带参数列出可用模型，`reset` 回到 `AGENT_MODEL` |
+| `/thinking [级别]` | 查看/切换思考强度（off/minimal/low/medium/high/xhigh/max） |
+| `/cwd <目录>` | 切换工作目录（限制在 `GUARD_ALLOW_ROOTS` 内，开新会话） |
+| `/schedule list` | 列出定时任务 |
+| `/schedule add <分 时 日 月 周> <任务描述>` | 新增定时任务，到点把任务描述发给 Agent，结果回当前会话（话题里添加就回话题） |
+| `/schedule on\|off\|rm <id>` / `/schedule run <id>` | 启用/停用/删除/立即触发定时任务 |
+| 发语音给机器人（可选） | 需配置 `AGENT_ASR_CMD` 或 `AGENT_ASR_URL`；配置后下载为 `file` 资源并转写，转写文本随 prompt 交给 Agent；未配置时直接回复「未启用语音功能」，不下载也不入队 |
 | 危险命令弹卡片 | 点「允许 / 本会话一直允许这一类 / 拒绝」，或直接回 `允许` / `拒绝` / 数字 |
 | Agent 要一段文本输入 | 直接回一条文字即可 |
 | 让 Agent 发图片/文件 | 它在回复里写一行 `MEDIA:/绝对路径` 即可：图片按扩展名内联显示（≤10MB），其它发出可下载的文件卡片（≤30MB），一轮最多 5 个 |
@@ -130,6 +156,8 @@ journalctl --user -u feishu-agent -f
 ## 五、安全边界（务必知道）
 
 - **这是给 owner 的遥控器，不是多租户服务**：白名单外的消息全部静默丢弃（含卡片点击）。话题内免 @ 也只对白名单 open_id 生效。
+- **定时任务会以 owner 身份自动执行**：`/schedule add` 的任务描述会直接作为 prompt 入队，不经过额外确认；只允许 owner 添加。
+- **语音转写外发风险**：配置 `AGENT_ASR_URL` 时音频会发送到该 HTTP 服务；敏感语音请只用本地 `AGENT_ASR_CMD`。
 - **确认 ≠ 沙箱**：guard 只按命令文本匹配，绕过去的写法（脚本文件里藏 `rm -rf`、拼接字符串）匹配不到。真要紧的隔离得靠单独用户/容器/VM。
 - `pi` 以 `pengchang` 身份跑，能碰 `pengchang` 能碰的一切；`AGENT_CWD` 只影响工具默认目录，不限制访问范围。
 - **媒体出站不限目录**：`MEDIA:/任意/路径` 都会被上传到飞书（只查“是不是普通文件”和大小）。如果不想让模型有能力往外发任意文件，就设 `FEISHU_MEDIA=off`；入站附件则只会落在 `FEISHU_INBOX_DIR` 里，文件名会清洗。
@@ -139,7 +167,7 @@ journalctl --user -u feishu-agent -f
 
 ```bash
 npm run typecheck          # tsc --noEmit
-npm test                   # 77 条：guard 规则、卡片结构、补漏轮询、引用正文、媒体收发、Bridge 全流程（假 channel + 假 pi）
+npm test                   # 97 条：guard 规则、卡片结构、补漏轮询、引用正文、媒体收发、cron/调度、会话扫描、ASR、Bridge 全流程（假 channel + 假 pi）
 node scripts/probe-vision.mjs   # 探测本机哪些模型真能看图（只读，14 个候选逐个发测试图）
 ```
 
@@ -163,6 +191,8 @@ node scripts/probe-vision.mjs   # 探测本机哪些模型真能看图（只读�
 | 任务一直「⏳ 收到」 | `pi` 子进程挂了会自动重启，`/status` 看状态；`journalctl` 里搜 `[pi]` |
 | 消息发出去了但完全没反应 | 先看 `journalctl` 有没有 `[feishu] 收到消息`。**有就是发送侧问题，没有就是事件没到本机**：`[poll] 补收到 N 条：事件没送到本机` 说明飞书漏推了（轮询已经兜住，最多慢 15s）；完全没有这行就先 `FEISHU_SDK_LOG=debug` 看有没有 ws 帧 |
 | `[poll] 没有读取会话 … 权限（code 230027` | 应用缺读消息的权限：群里要 `im:message.group_msg`，去开发者后台「权限管理」加上并重新发版；暂时用不到就把那个群从 `FEISHU_POLL_CHATS` 里删掉 |
-| 崩溃后 Agent 不记得刚才聊了什么 | 正常：重启就是新会话，重发任务；只有进程不倒时才连续 |
+| 崩溃后 Agent 不记得刚才聊了什么 | 默认会续最近会话（`AGENT_RESUME=on`）；若设了 `off` 则重启开新会话。也可发 `/sessions` 再 `/resume <序号>` 手动恢复 |
+| 语音消息没转写 | 语音默认关闭：需在 `.env` 配置 `AGENT_ASR_CMD` 或 `AGENT_ASR_URL` 并重启；未配置时机器人会回复「当前未启用语音功能」。本地命令需要能读音频，非 wav 会先调用 `AGENT_FFMPEG_BIN` 转码（失败则直接把原文件交给命令）；`journalctl` 搜 `[asr]` |
+| 定时任务没触发 | 确认 `FEISHU_SCHEDULE_FILE` 可写、任务为启用状态；错过的触发超过 `FEISHU_SCHEDULE_GRACE_MS` 会记 `missed` 不补跑；`journalctl` 搜 `[schedule]` |
 | `/stop` 之后下一条很慢 | 被中止那轮的工具进程（比如 `sleep`）还在跑，`pi` 会等它退完才接新任务 |
 | 上下文串了 | `/reset`；或直接删 `AGENT_SESSION_DIR` 里的 `*.jsonl`（先停服务） |

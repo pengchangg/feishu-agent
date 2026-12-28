@@ -128,11 +128,12 @@ export function quoteHeading(senderId: string | undefined, ctx: QuoteContext): s
 	return "其他成员";
 }
 
-/** 被引用的那条如果是图片/文件，把 file_key 挖出来，好让桥接下载成本地路径。 */
+/** 被引用的那条如果是图片/文件/语音，把 file_key 挖出来，好让桥接下载成本地路径。 */
 export interface QuotedResource {
-	kind: "image" | "file";
+	kind: "image" | "file" | "audio";
 	fileKey: string;
 	fileName?: string;
+	durationMs?: number;
 }
 
 export function resourceOf(item: FetchedMessage): QuotedResource | undefined {
@@ -146,6 +147,12 @@ export function resourceOf(item: FetchedMessage): QuotedResource | undefined {
 		if (!key) return undefined;
 		const name = typeof data?.file_name === "string" ? data.file_name : undefined;
 		return { kind: "file", fileKey: key, fileName: name };
+	}
+	if (item.msg_type === "audio") {
+		const key = typeof data?.file_key === "string" ? data.file_key : undefined;
+		if (!key) return undefined;
+		const durationMs = typeof data?.duration === "number" ? data.duration : undefined;
+		return { kind: "audio", fileKey: key, durationMs };
 	}
 	return undefined;
 }

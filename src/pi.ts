@@ -4,6 +4,8 @@ import fs from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 import type { Config } from "./config.js";
 import { errText, log } from "./log.js";
+import { RuntimeStore } from "./runtime.js";
+import { latestSession } from "./sessions.js";
 
 export interface UiRequest {
 	id: string;
@@ -48,6 +50,12 @@ export interface PiLike {
 	newSession(): Promise<void>;
 	getState(): Promise<any>;
 	respondUi(id: string, payload: Record<string, unknown>): void;
+	switchSession(sessionPath: string): Promise<void>;
+	setModel(provider: string, modelId: string): Promise<any>;
+	getAvailableModels(): Promise<any[]>;
+	setThinkingLevel(level: string): Promise<any>;
+	getAvailableThinkingLevels(): Promise<string[]>;
+	restart(opts?: { cwd?: string; sessionFile?: string }): Promise<void>;
 }
 
 interface PendingCommand {
@@ -91,9 +99,26 @@ export class PiRpc extends EventEmitter {
 	private idlePromise?: Promise<void>;
 	private active = false;
 	private starting?: Promise<void>;
+	private sessionFile?: string;
+	private currentCwd: string;
+	private model?: string;
+	private thinking?: string;
+	private readonly runtime: RuntimeStore;
 
-	constructor(private readonly cfg: Config) {
+	constructor(
+		private readonly cfg: Config,
+		runtime?: RuntimeStore,
+	) {
 		super();
+		this.runtime = runtime ?? new RuntimeStore(cfg.pi.stateFile ?? "");
+		const saved = this.runtime.load();
+		this.currentCwd = saved.cwd ?? cfg.pi.cwd;
+		this.model = saved.model;
+		this.thinking = saved.thinking;
+		if (cfg.pi.resume !== false) {
+			const savedSession = saved.sessionFile && fs.existsSync(saved.sessionFile) ? saved.sessionFile : undefined;
+			this.sessionFile = savedSession ?? latestSession(cfg.pi.sessionDir, this.currentCwd)?.path;
+		}
 		this.setMaxListeners(50);
 	}
 
@@ -105,71 +130,101 @@ export class PiRpc extends EventEmitter {
 		return this.active;
 	}
 
+	get currentSessionFile(): string | undefined {
+		return this.sessionFile;
+	}
+
 	async start(): Promise<void> {
 		if (this.starting) return this.starting;
 		this.starting = (async () => {
-			const args = [
-				"--mode",
-				"rpc",
-				"--name",
-				"feishu",
-				"--session-dir",
-				this.cfg.pi.sessionDir,
-				"--extension",
-				this.cfg.pi.guardExtension,
-			];
-			if (this.cfg.pi.model) args.push("--model", this.cfg.pi.model);
-			if (this.cfg.pi.thinking) args.push("--thinking", this.cfg.pi.thinking);
-			// 把「要发文件就写 MEDIA:/路径」的约定塞进系统提示（附在主提示后面，不动用户自己的配置）。
-			if (this.cfg.feishu.media) {
-				if (fs.existsSync(this.cfg.pi.mediaPrompt)) {
-					args.push("--append-system-prompt", this.cfg.pi.mediaPrompt);
-				} else {
-					log.warn(`[pi] 找不到媒体协议提示 ${this.cfg.pi.mediaPrompt}，MEDIA: 标记只能靠模型自觉`);
-				}
-			}
-			args.push(...this.cfg.pi.extraArgs);
-
-			log.info(`[pi] spawn: ${this.cfg.pi.bin} ${args.join(" ")} (cwd=${this.cfg.pi.cwd})`);
-			const child = spawn(this.cfg.pi.bin, args, {
-				cwd: this.cfg.pi.cwd,
-				env: buildChildEnv(this.cfg.pi.guardTimeoutSec, this.cfg.pi.guardAllowRoots),
-				stdio: ["pipe", "pipe", "pipe"],
-			}) as ChildProcessWithoutNullStreams;
-
-			this.child = child;
-			child.stdout.on("data", (chunk: Buffer) => this.onStdout(chunk));
-			child.stderr.on("data", (chunk: Buffer) => {
-				const text = chunk.toString("utf8").trimEnd();
-				if (!text) return;
-				// pi 的致命错误（网络/TLS/鉴权）只出现在 stderr，info 级别也得能看见
-				if (/\b(error|failed|unable to|refused|ECONN|UNABLE_TO)\b/i.test(text)) log.warn(`[pi:stderr] ${text}`);
-				else log.debug(`[pi:stderr] ${text}`);
-			});
-			child.on("error", (error) => {
-				log.error(`[pi] spawn 失败: ${errText(error)}`);
-			});
-			child.on("close", (code, signal) => {
-				if (this.child !== child) return;
-				this.onClose(code, signal);
-			});
-
-			// 用 get_state 探测进程是否真的活着（并预热 token）
+			const restoring = this.sessionFile;
 			try {
-				await this.command({ type: "get_state" }, 60_000);
-				this.restartAttempts = 0;
-				log.info("[pi] RPC 就绪");
-				this.emit("up");
+				await this.spawnOnce();
 			} catch (error) {
-				log.error(`[pi] 启动握手失败: ${errText(error)}`);
-				this.child?.kill("SIGKILL");
-				throw error;
+				if (!restoring) throw error;
+				log.warn(`[pi] 恢复会话 ${restoring} 失败（${errText(error)}），去掉 --session 重试一次`);
+				this.sessionFile = undefined;
+				await this.spawnOnce();
 			}
+			this.restartAttempts = 0;
+			log.info(`[pi] RPC 就绪（cwd=${this.currentCwd}${this.sessionFile ? `，session=${this.sessionFile}` : ""}）`);
+			this.emit("up");
 		})();
 		try {
 			await this.starting;
 		} finally {
 			this.starting = undefined;
+		}
+	}
+
+	private async spawnOnce(): Promise<void> {
+		const args = [
+			"--mode",
+			"rpc",
+			"--name",
+			"feishu",
+			"--session-dir",
+			this.cfg.pi.sessionDir,
+			"--extension",
+			this.cfg.pi.guardExtension,
+		];
+		if (this.sessionFile) args.push("--session", this.sessionFile);
+		const model = this.model ?? this.cfg.pi.model;
+		const thinking = this.thinking ?? this.cfg.pi.thinking;
+		if (model) args.push("--model", model);
+		if (thinking) args.push("--thinking", thinking);
+		// 把「要发文件就写 MEDIA:/路径」的约定塞进系统提示（附在主提示后面，不动用户自己的配置）。
+		if (this.cfg.feishu.media) {
+			if (fs.existsSync(this.cfg.pi.mediaPrompt)) {
+				args.push("--append-system-prompt", this.cfg.pi.mediaPrompt);
+			} else {
+				log.warn(`[pi] 找不到媒体协议提示 ${this.cfg.pi.mediaPrompt}，MEDIA: 标记只能靠模型自觉`);
+			}
+		}
+		args.push(...this.cfg.pi.extraArgs);
+
+		log.info(`[pi] spawn: ${this.cfg.pi.bin} ${args.join(" ")} (cwd=${this.currentCwd})`);
+		const child = spawn(this.cfg.pi.bin, args, {
+			cwd: this.currentCwd,
+			env: buildChildEnv(this.cfg.pi.guardTimeoutSec, this.cfg.pi.guardAllowRoots),
+			stdio: ["pipe", "pipe", "pipe"],
+		}) as ChildProcessWithoutNullStreams;
+
+		this.child = child;
+		child.stdout.on("data", (chunk: Buffer) => this.onStdout(chunk));
+		child.stderr.on("data", (chunk: Buffer) => {
+			const text = chunk.toString("utf8").trimEnd();
+			if (!text) return;
+			// pi 的致命错误（网络/TLS/鉴权）只出现在 stderr，info 级别也得能看见
+			if (/\b(error|failed|unable to|refused|ECONN|UNABLE_TO)\b/i.test(text)) log.warn(`[pi:stderr] ${text}`);
+			else log.debug(`[pi:stderr] ${text}`);
+		});
+		child.on("error", (error) => {
+			log.error(`[pi] spawn 失败: ${errText(error)}`);
+		});
+		child.on("close", (code, signal) => {
+			if (this.child !== child) return;
+			this.onClose(code, signal);
+		});
+
+		// 用 get_state 探测进程是否真的活着（并预热 token）
+		try {
+			const state = await this.command({ type: "get_state" }, 60_000);
+			this.trackState(state);
+		} catch (error) {
+			log.error(`[pi] 启动握手失败: ${errText(error)}`);
+			if (this.child === child) this.child = undefined;
+			child.kill("SIGKILL");
+			throw error;
+		}
+	}
+
+	private trackState(state: any): void {
+		if (state && typeof state.sessionFile === "string" && state.sessionFile.trim()) {
+			if (state.sessionFile !== this.sessionFile) {
+				this.sessionFile = state.sessionFile;
+				this.runtime.update({ sessionFile: state.sessionFile });
+			}
 		}
 	}
 
@@ -212,6 +267,7 @@ export class PiRpc extends EventEmitter {
 			return;
 		}
 		log.error(`[pi] 意外退出 (code=${code}, signal=${signal})，${wasActive ? "当前任务已中断，" : ""}准备重启`);
+		if (this.cfg.pi.resume === false) this.sessionFile = undefined;
 		this.emit("down", { code, signal, wasActive });
 		this.scheduleRestart();
 	}
@@ -332,10 +388,90 @@ export class PiRpc extends EventEmitter {
 
 	async newSession(): Promise<void> {
 		await this.command({ type: "new_session" });
+		await this.getState().catch(() => undefined);
 	}
 
 	async getState(): Promise<any> {
-		return this.command({ type: "get_state" });
+		const state = await this.command({ type: "get_state" });
+		this.trackState(state);
+		return state;
+	}
+
+	async switchSession(sessionPath: string): Promise<void> {
+		await this.command({ type: "switch_session", sessionPath }, 60_000);
+		this.sessionFile = sessionPath;
+		await this.getState().catch(() => undefined);
+	}
+
+	async setModel(provider: string, modelId: string): Promise<any> {
+		const result = await this.command({ type: "set_model", provider, modelId });
+		this.model = `${provider}/${modelId}`;
+		this.runtime.update({ model: this.model });
+		return result;
+	}
+
+	async getAvailableModels(): Promise<any[]> {
+		const data = await this.command({ type: "get_available_models" });
+		return Array.isArray(data?.models) ? data.models : Array.isArray(data) ? data : [];
+	}
+
+	async setThinkingLevel(level: string): Promise<any> {
+		const result = await this.command({ type: "set_thinking_level", level });
+		this.thinking = level;
+		this.runtime.update({ thinking: level });
+		return result;
+	}
+
+	async getAvailableThinkingLevels(): Promise<string[]> {
+		const data = await this.command({ type: "get_available_thinking_levels" });
+		const levels = Array.isArray(data?.levels) ? data.levels : Array.isArray(data) ? data : [];
+		return levels.map((level: unknown) => String(level));
+	}
+
+	/** 主动重启（换 cwd / 会话），不走崩溃退避。 */
+	async restart(opts: { cwd?: string; sessionFile?: string } = {}): Promise<void> {
+		if (opts.cwd !== undefined) {
+			this.currentCwd = opts.cwd;
+			this.runtime.update({ cwd: opts.cwd });
+		}
+		if ("sessionFile" in opts) {
+			this.sessionFile = opts.sessionFile;
+			this.runtime.update({ sessionFile: opts.sessionFile });
+		}
+		this.closing = true;
+		clearTimeout(this.restartTimer);
+		const child = this.child;
+		this.child = undefined;
+		if (child) {
+			try {
+				child.stdin.end();
+			} catch {
+				/* ignore */
+			}
+			child.kill("SIGTERM");
+			await new Promise<void>((resolve) => {
+				const timer = setTimeout(() => {
+					child.kill("SIGKILL");
+					resolve();
+				}, 5_000);
+				child.once("close", () => {
+					clearTimeout(timer);
+					resolve();
+				});
+			});
+		}
+		this.closing = false;
+		this.active = false;
+		this.resolveIdle();
+		for (const [, pending] of this.pending) {
+			clearTimeout(pending.timer);
+			pending.reject(new Error("pi 正在重启"));
+		}
+		this.pending.clear();
+		this.buffer = "";
+		this.decoder = new StringDecoder("utf8");
+		this.restartAttempts = 0;
+		await this.start();
 	}
 
 	/** 回一个 extension_ui_request 的响应。 */

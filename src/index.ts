@@ -3,6 +3,7 @@ import { config } from "./config.js";
 import { Bridge } from "./bridge.js";
 import { errText, log, setLogLevel } from "./log.js";
 import { PiRpc } from "./pi.js";
+import { RuntimeStore } from "./runtime.js";
 
 setLogLevel(config.logLevel);
 
@@ -15,8 +16,9 @@ if (!fs.existsSync(config.pi.guardExtension)) {
 	log.warn(`[agent] 找不到确认扩展 ${config.pi.guardExtension}，危险命令将无人把关`);
 }
 
-const pi = new PiRpc(config);
-const bridge = new Bridge(config, pi);
+const runtime = new RuntimeStore(config.pi.stateFile);
+const pi = new PiRpc(config, runtime);
+const bridge = new Bridge(config, pi, undefined, { runtime });
 let shuttingDown = false;
 
 async function shutdown(reason: string): Promise<void> {

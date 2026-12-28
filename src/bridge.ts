@@ -11,6 +11,7 @@ import type { Config } from "./config.js";
 import { codeBlock, confirmCard, decidedCard } from "./cards.js";
 import { errText, log } from "./log.js";
 import {
+	expandHome,
 	fileSize,
 	formatBytes,
 	Inbox,
@@ -24,6 +25,11 @@ import {
 import { ChatPoller, ChatRegistry, type ChatKind, type ListedMessage } from "./poll.js";
 import { truncate, type PiLike, type ToolActivity, type UiRequest } from "./pi.js";
 import { QuoteFetcher, type FetchedMessage, type QuotedResource } from "./quote.js";
+import { RuntimeStore } from "./runtime.js";
+import { findSession, listSessions, type SessionInfo } from "./sessions.js";
+import { createTranscriber, type Transcriber } from "./asr.js";
+import { nextRunAt, parseCron } from "./cron.js";
+import { ScheduleRunner, ScheduleStore, type ScheduleEntry } from "./schedule.js";
 
 /** Bridge 用到的 channel 能力（抽出来是为了能拿假 channel 跑测试）。 */
 export interface LarkLike {
@@ -62,6 +68,10 @@ const HELP_TEXT = [
 	"- 直接发消息 = 给 Agent 下任务（读文件、跑命令、改代码）",
 	"- `/status` 查看状态，`/stop` 中止当前任务",
 	"- `/reset` 清空对话上下文（开新会话）",
+	"- `/sessions` 查看最近会话，`/resume <序号|id>` 恢复会话",
+	"- `/model [provider/model]` 切换模型，`/thinking [级别]` 切换思考强度",
+	"- `/cwd [目录]` 查看或切换工作目录（会开新会话）",
+	"- `/schedule add <cron> <任务>` 添加定时任务，`/schedule list` 查看",
 	"- 危险命令会弹确认卡片，点按钮或回 `允许` / `拒绝`",
 	"- 只有白名单里的人能指挥它",
 ].join("\n");
@@ -135,17 +145,32 @@ export class Bridge {
 	/** 收发图片/文件的开关与落盘目录（FEISHU_MEDIA=off 时整块关掉）。 */
 	private readonly mediaEnabled: boolean;
 	private readonly inbox: Inbox;
+	private readonly runtime: RuntimeStore;
+	private readonly transcriber?: Transcriber;
+	private readonly schedules: ScheduleStore;
+	private readonly scheduleRunner: ScheduleRunner;
+	/** 最近一次 /sessions 的列表，供 /resume <序号> 使用。 */
+	private lastSessions: SessionInfo[] = [];
 
 	constructor(
 		private readonly cfg: Config,
 		private readonly pi: PiLike,
 		channel?: LarkLike,
-		opts: { progressIntervalMs?: number } = {},
+		opts: { progressIntervalMs?: number; runtime?: RuntimeStore } = {},
 	) {
 		this.channel = channel ?? createFeishuChannel(cfg);
 		this.progressIntervalMs = opts.progressIntervalMs ?? PROGRESS_INTERVAL_MS;
 		this.mediaEnabled = cfg.feishu.media;
 		this.inbox = new Inbox(cfg.feishu.inboxDir);
+		this.runtime = opts.runtime ?? new RuntimeStore(cfg.pi.stateFile ?? "");
+		this.transcriber = cfg.asr ? createTranscriber(cfg.asr) : undefined;
+		this.schedules = new ScheduleStore(cfg.schedule?.file ?? "");
+		this.scheduleRunner = new ScheduleRunner({
+			store: this.schedules,
+			enqueue: (entry) => this.enqueueSchedule(entry),
+			tickMs: cfg.schedule?.tickMs,
+			graceMs: cfg.schedule?.graceMs,
+		});
 		this.quotes = new QuoteFetcher({
 			getMessage: (messageId) => this.fetchMessage(messageId),
 			download: (messageId, resource) => this.saveResource(messageId, resource),
@@ -192,9 +217,14 @@ export class Bridge {
 			log.info("[media] FEISHU_MEDIA=off：不下载、不解析附件，入站图片/文件按普通文本处理");
 		}
 		this.poller?.start();
+		if (this.cfg.schedule?.file) {
+			this.scheduleRunner.start();
+			log.info(`[schedule] 定时任务已启用：${this.schedules.list().length} 条，文件=${this.cfg.schedule.file}`);
+		}
 	}
 
 	async stop(): Promise<void> {
+		this.scheduleRunner.stop();
 		this.poller?.stop();
 		for (const [, pending] of this.pendingUi) clearTimeout(pending.timer);
 		this.pendingUi.clear();
@@ -226,7 +256,13 @@ export class Bridge {
 		this.pi.on("down", (info: { wasActive: boolean }) => {
 			const chatId = this.activeChatId;
 			if (!chatId || !info.wasActive) return;
-			void this.sendText(chatId, "⚠️ Agent 进程异常退出，已自动重启。会话上下文已重置，请重发刚才的任务。");
+			const resumed = this.cfg.pi.resume !== false;
+			void this.sendText(
+				chatId,
+				resumed
+					? "⚠️ Agent 进程异常退出，已自动重启并恢复会话，请重发刚才的任务。"
+					: "⚠️ Agent 进程异常退出，已自动重启。会话上下文已重置，请重发刚才的任务。",
+			);
 		});
 	}
 
@@ -300,12 +336,12 @@ export class Bridge {
 		return block ? `${block}\n\n---\n${text}` : text;
 	}
 
-	/** 把一条消息里的图片/文件全下载到 inbox（失败也返回 ref，只是没有 path）。 */
+	/** 把一条消息里的图片/文件/语音全下载到 inbox（失败也返回 ref，只是没有 path）。 */
 	private async saveIncoming(msg: NormalizedMessage): Promise<MediaRef[]> {
 		const refs: MediaRef[] = [];
 		let index = 0;
 		for (const resource of msg.resources ?? []) {
-			if (resource.type !== "image" && resource.type !== "file") continue;
+			if (resource.type !== "image" && resource.type !== "file" && resource.type !== "audio") continue;
 			index += 1;
 			const kind = resource.type;
 			const saved = await this.saveResource(
@@ -317,7 +353,21 @@ export class Bridge {
 				refs.push({ kind, name: resource.fileName, error: "下载失败" });
 				continue;
 			}
-			refs.push({ kind, path: saved, size: fileSize(saved), name: resource.fileName });
+			const ref: MediaRef = { kind, path: saved, size: fileSize(saved), name: resource.fileName };
+			if (kind === "audio") {
+				if (!this.transcriber) {
+					ref.transcriptError = "未启用语音功能";
+				} else {
+					try {
+						ref.transcript = await this.transcriber.transcribe(saved);
+						log.info(`[asr] ${msg.messageId} 语音转写完成：${truncate(ref.transcript, 80)}`);
+					} catch (error) {
+						ref.transcriptError = errText(error);
+						log.warn(`[asr] ${msg.messageId} 语音转写失败: ${errText(error)}`);
+					}
+				}
+			}
+			refs.push(ref);
 		}
 		return refs;
 	}
@@ -329,7 +379,8 @@ export class Bridge {
 		let res: any;
 		try {
 			res = await api({
-				params: { type: resource.kind },
+				// 飞书资源下载接口只认 image / file，语音也走 file
+				params: { type: resource.kind === "audio" ? "file" : resource.kind },
 				path: { message_id: messageId, file_key: resource.fileKey },
 			});
 		} catch (error) {
@@ -409,12 +460,29 @@ export class Bridge {
 			await this.handleCommand(msg, text);
 			return;
 		}
+		// 语音是可选能力：没有配置转写处理程序时直接拒绝，不下载也不入队。
+		const hasAudio = msg.resources?.some((resource) => resource.type === "audio") ?? false;
+		if (hasAudio && !this.transcriber) {
+			await this.replyText(msg, "当前未启用语音功能，暂不支持语音消息。");
+			return;
+		}
 		// 入站附件先落盘：事件里只有 file_key，模型看不到内容，得给它本地路径。
 		const refs = this.mediaEnabled && msg.resources?.length > 0 ? await this.saveIncoming(msg) : [];
+		const audios = refs.filter((ref) => ref.kind === "audio");
+		if (audios.length > 0) {
+			const failed = audios.filter((ref) => !ref.transcript);
+			for (const ref of failed) {
+				await this.replyText(
+					msg,
+					`⚠️ 语音转写失败：${ref.transcriptError ?? "未知原因"}${ref.path ? `（音频已保存：${ref.path}）` : ""}`,
+				);
+			}
+			if (failed.length === audios.length && !text) return;
+		}
 		const block = mediaBlock(refs);
 		const prompt = block ? (text ? `${text}\n\n${block}` : block) : text;
 		if (!prompt) {
-			await this.replyText(msg, "（这条消息没有可处理的内容：支持文本、图片、文件）");
+			await this.replyText(msg, "（这条消息没有可处理的内容：支持文本、图片、文件、语音）");
 			return;
 		}
 		if (refs.length > 0) {
@@ -440,12 +508,12 @@ export class Bridge {
 		);
 	}
 
-	private enqueue(msg: NormalizedMessage, text: string): void {
+	private enqueue(msg: NormalizedMessage, text: string, ackText?: string): void {
 		const ahead = this.queueDepth;
 		this.queueDepth += 1;
 		const ack = this.replyAndGetId(
 			msg,
-			ahead > 0 ? `⏳ 已排队（前面还有 ${ahead} 个任务）` : "⏳ 收到，开始处理…",
+			ahead > 0 ? `⏳ 已排队（前面还有 ${ahead} 个任务）` : (ackText ?? "⏳ 收到，开始处理…"),
 		);
 		this.jobChain = this.jobChain
 			.then(() => this.execute(msg, text, ack))
@@ -555,8 +623,8 @@ export class Bridge {
 	}
 
 	private async handleCommand(msg: NormalizedMessage, text: string): Promise<void> {
-		const [rawCmd, ...rest] = text.split(/\s+/);
-		const cmd = (rawCmd ?? "").toLowerCase();
+		const [rawCmd = "", ...rest] = text.split(/\s+/);
+		const cmd = rawCmd.toLowerCase();
 		switch (cmd) {
 			case "/help":
 			case "/start": {
@@ -588,19 +656,400 @@ export class Bridge {
 				await this.sendStatus(msg);
 				return;
 			}
+			case "/sessions": {
+				await this.sendSessions(msg);
+				return;
+			}
+			case "/resume": {
+				await this.resumeSession(msg, rest.join(" ").trim());
+				return;
+			}
 			case "/model": {
-				const wanted = rest.join(" ").trim();
-				await this.replyText(
-					msg,
-					wanted
-						? "模型切换暂时只能在 pi 配置里改（改完重启 feishu-agent.service）。"
-						: "模型由 pi 自身配置决定（`~/.pi/agent/settings.json`）。",
-				);
+				await this.handleModelCommand(msg, rest.join(" ").trim());
+				return;
+			}
+			case "/thinking": {
+				await this.handleThinkingCommand(msg, rest.join(" ").trim());
+				return;
+			}
+			case "/cwd": {
+				await this.handleCwdCommand(msg, rest.join(" ").trim());
+				return;
+			}
+			case "/schedule": {
+				await this.handleScheduleCommand(msg, text.slice(rawCmd.length).trim());
 				return;
 			}
 			default:
 				await this.replyText(msg, `未知命令 ${cmd}，发 /help 看用法。`);
 		}
+	}
+
+	private currentCwd(): string {
+		return this.runtime.load().cwd ?? this.cfg.pi.cwd;
+	}
+
+	private async sendSessions(msg: NormalizedMessage): Promise<void> {
+		const sessions = listSessions(this.cfg.pi.sessionDir, { cwd: this.currentCwd(), limit: 10 });
+		this.lastSessions = sessions;
+		if (sessions.length === 0) {
+			await this.replyText(msg, "当前工作目录下还没有历史会话。");
+			return;
+		}
+		const current = this.runtime.load().sessionFile;
+		const lines = ["**最近会话**（发 `/resume <序号>` 恢复）", ""];
+		sessions.forEach((session, index) => {
+			const label = session.name || session.snippet || "（无标题）";
+			const mark = current && path.resolve(current) === path.resolve(session.path) ? " ← 当前" : "";
+			lines.push(`${index + 1}. ${label} · ${formatTime(session.mtimeMs)} · \`${session.id.slice(0, 8)}\`${mark}`);
+		});
+		await this.sendMarkdown(msg, lines.join("\n"));
+	}
+
+	private async resumeSession(msg: NormalizedMessage, ref: string): Promise<void> {
+		if (!ref) {
+			await this.replyText(msg, "用法：/resume <序号|会话id|路径>（先发 /sessions 看列表）");
+			return;
+		}
+		if (this.pi.isBusy) {
+			await this.replyText(msg, "有任务在跑，先 /stop 或等它结束再恢复会话。");
+			return;
+		}
+		const sessions = this.lastSessions.length > 0
+			? this.lastSessions
+			: listSessions(this.cfg.pi.sessionDir, { cwd: this.currentCwd(), limit: 20 });
+		const found = findSession(sessions, ref) ?? findSession(
+			listSessions(this.cfg.pi.sessionDir, { cwd: this.currentCwd(), limit: 20 }),
+			ref,
+		);
+		if (!found) {
+			await this.replyText(msg, `❌ 没找到会话 ${ref}，发 /sessions 看可用列表。`);
+			return;
+		}
+		try {
+			await this.pi.switchSession(found.path);
+			this.runtime.update({ sessionFile: found.path });
+			const label = found.name || found.snippet || found.id.slice(0, 8);
+			await this.replyText(msg, `✅ 已恢复会话：${label}（${found.id.slice(0, 8)}）`);
+		} catch (error) {
+			await this.replyText(msg, `❌ 恢复会话失败：${errText(error)}`);
+		}
+	}
+
+	private async handleModelCommand(msg: NormalizedMessage, wanted: string): Promise<void> {
+		let state: any = undefined;
+		try {
+			state = await this.pi.getState();
+		} catch (error) {
+			log.warn(`[agent] get_state 失败: ${errText(error)}`);
+		}
+		let models: any[] = [];
+		try {
+			models = await this.pi.getAvailableModels();
+		} catch (error) {
+			log.warn(`[agent] get_available_models 失败: ${errText(error)}`);
+		}
+		const idOf = (m: any): string => String(m?.id ?? m?.modelId ?? m?.model ?? m?.name ?? "");
+		const provOf = (m: any): string => String(m?.provider ?? "");
+		const fullOf = (m: any): string => (provOf(m) ? `${provOf(m)}/${idOf(m)}` : idOf(m));
+		const current = state?.model
+			? `${state.model.provider}/${state.model.id}`
+			: (this.runtime.load().model ?? "未知");
+		if (!wanted || wanted.toLowerCase() === "list") {
+			const lines = [`当前模型：${current}`, ""];
+			if (models.length > 0) {
+				lines.push("可用模型：");
+				for (const m of models.slice(0, 30)) {
+					const full = fullOf(m);
+					const mark = full === current ? " ✅" : "";
+					const vision = Array.isArray(m?.input) && m.input.includes("image") ? " [图]" : "";
+					lines.push(`- ${full}${vision}${mark}`);
+				}
+				if (models.length > 30) lines.push(`- …共 ${models.length} 个`);
+			} else {
+				lines.push("（没拿到可用模型列表，可直接用 /model provider/model 尝试切换）");
+			}
+			lines.push("", "用法：/model <provider/model> · /model reset");
+			await this.sendMarkdown(msg, lines.join("\n"));
+			return;
+		}
+		const spec = wanted.replace(/^[`'\"]+|[`'\"]+$/g, "").trim();
+		if (spec.toLowerCase() === "reset") {
+			const fallback = this.cfg.pi.model?.trim();
+			if (!fallback) {
+				this.runtime.update({ model: undefined });
+				await this.replyText(msg, "已清除运行期模型覆盖，重启 feishu-agent 后使用 pi 默认模型。");
+				return;
+			}
+			const slash = fallback.indexOf("/");
+			if (slash <= 0 || slash === fallback.length - 1) {
+				await this.replyText(msg, `❌ AGENT_MODEL 不是 provider/model 格式：${fallback}`);
+				return;
+			}
+			const provider = fallback.slice(0, slash);
+			const modelId = fallback.slice(slash + 1);
+			try {
+				await this.pi.setModel(provider, modelId);
+				this.runtime.update({ model: `${provider}/${modelId}` });
+				await this.replyText(msg, `✅ 已恢复默认模型 ${provider}/${modelId}`);
+			} catch (error) {
+				await this.replyText(msg, `❌ 恢复默认模型失败：${errText(error)}`);
+			}
+			return;
+		}
+		let provider: string | undefined;
+		let modelId: string | undefined;
+		const exact = models.find((m) => fullOf(m) === spec || idOf(m) === spec);
+		const fuzzy = models.filter((m) => fullOf(m).endsWith(`/${spec}`) || idOf(m).endsWith(spec));
+		const hits = exact ? [exact] : fuzzy;
+		if (hits.length === 1) {
+			provider = provOf(hits[0]);
+			modelId = idOf(hits[0]);
+		} else if (hits.length > 1) {
+			await this.replyText(msg, `❌ ${spec} 匹配到多个模型，请写全：${hits.slice(0, 10).map(fullOf).join("、")}`);
+			return;
+		} else if (spec.includes("/")) {
+			if (models.length > 0) {
+				await this.replyText(msg, `❌ 没有模型 ${spec}，发 /model 查看可用列表。`);
+				return;
+			}
+			const index = spec.indexOf("/");
+			provider = spec.slice(0, index);
+			modelId = spec.slice(index + 1);
+		} else {
+			await this.replyText(msg, `❌ 没有模型 ${spec}，发 /model 查看可用列表。`);
+			return;
+		}
+		if (!provider || !modelId) {
+			await this.replyText(msg, "用法：/model <provider/model>");
+			return;
+		}
+		try {
+			await this.pi.setModel(provider, modelId);
+			this.runtime.update({ model: `${provider}/${modelId}` });
+			await this.replyText(msg, `✅ 模型已切换为 ${provider}/${modelId}`);
+		} catch (error) {
+			await this.replyText(msg, `❌ 切换模型失败：${errText(error)}`);
+		}
+	}
+
+	private async handleThinkingCommand(msg: NormalizedMessage, wanted: string): Promise<void> {
+		let state: any = undefined;
+		try {
+			state = await this.pi.getState();
+		} catch (error) {
+			log.warn(`[agent] get_state 失败: ${errText(error)}`);
+		}
+		let levels: string[] = [];
+		try {
+			levels = await this.pi.getAvailableThinkingLevels();
+		} catch (error) {
+			log.warn(`[agent] get_available_thinking_levels 失败: ${errText(error)}`);
+		}
+		const current = state?.thinkingLevel ?? this.runtime.load().thinking ?? this.cfg.pi.thinking ?? "未知";
+		if (!wanted) {
+			const lines = [`当前思考强度：${current}`];
+			if (levels.length > 0) lines.push(`可选：${levels.join(" / ")}`);
+			lines.push("", "用法：/thinking <级别>");
+			await this.sendMarkdown(msg, lines.join("\n"));
+			return;
+		}
+		const level = wanted.toLowerCase();
+		if (levels.length > 0 && !levels.includes(level)) {
+			await this.replyText(msg, `❌ 不支持的思考强度 ${level}，可选：${levels.join(" / ")}`);
+			return;
+		}
+		try {
+			await this.pi.setThinkingLevel(level);
+			this.runtime.update({ thinking: level });
+			await this.replyText(msg, `✅ 思考强度已切换为 ${level}`);
+		} catch (error) {
+			await this.replyText(msg, `❌ 切换思考强度失败：${errText(error)}`);
+		}
+	}
+
+	private async handleCwdCommand(msg: NormalizedMessage, wanted: string): Promise<void> {
+		const current = this.currentCwd();
+		if (!wanted) {
+			await this.replyText(msg, `当前工作目录：${current}`);
+			return;
+		}
+		const target = path.resolve(current, expandHome(wanted));
+		let stat: fs.Stats;
+		try {
+			stat = fs.statSync(target);
+		} catch {
+			await this.replyText(msg, `❌ 目录不存在：${target}`);
+			return;
+		}
+		if (!stat.isDirectory()) {
+			await this.replyText(msg, `❌ 不是目录：${target}`);
+			return;
+		}
+		const roots = (this.cfg.pi.guardAllowRoots ?? []).map((root) => path.resolve(expandHome(root)));
+		const insideRoots = roots.length === 0 || roots.some((root) => {
+			const rel = path.relative(root, target);
+			return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+		});
+		if (!insideRoots) {
+			await this.replyText(msg, `❌ 目录必须在允许的根目录内：${roots.join("、")}`);
+			return;
+		}
+		if (target === path.resolve(current)) {
+			await this.replyText(msg, `已经是当前工作目录：${target}`);
+			return;
+		}
+		if (this.pi.isBusy) {
+			await this.replyText(msg, "有任务在跑，先 /stop 或等它结束再切目录。");
+			return;
+		}
+		const previous = this.runtime.load();
+		try {
+			await this.pi.restart({ cwd: target, sessionFile: undefined });
+			this.runtime.update({ cwd: target });
+			await this.replyText(msg, `✅ 工作目录已切换为 ${target}（已开新会话）`);
+		} catch (error) {
+			this.runtime.update({ cwd: previous.cwd ?? this.cfg.pi.cwd, sessionFile: previous.sessionFile });
+			try {
+				await this.pi.restart({ cwd: previous.cwd ?? this.cfg.pi.cwd, sessionFile: previous.sessionFile });
+			} catch (rollbackError) {
+				log.warn(`[agent] 回滚工作目录失败: ${errText(rollbackError)}`);
+			}
+			await this.replyText(msg, `❌ 切换工作目录失败：${errText(error)}`);
+		}
+	}
+
+	private async handleScheduleCommand(msg: NormalizedMessage, args: string): Promise<void> {
+		const trimmed = args.trim();
+		const spaceIndex = trimmed.search(/\s/);
+		const sub = (spaceIndex === -1 ? trimmed : trimmed.slice(0, spaceIndex)).toLowerCase();
+		const rest = spaceIndex === -1 ? "" : trimmed.slice(spaceIndex + 1).trim();
+		if (sub === "help") {
+			await this.replyText(
+				msg,
+				"用法：\n/schedule list\n/schedule add <分 时 日 月 周> <任务描述>\n/schedule rm|delete <id>\n/schedule on|off <id>\n/schedule run <id>",
+			);
+			return;
+		}
+		if (!sub || sub === "list") {
+			const entries = this.schedules.list();
+			if (entries.length === 0) {
+				await this.replyText(msg, "还没有定时任务。用法：/schedule add <cron> <任务描述>");
+				return;
+			}
+			const lines = ["**定时任务**", ""];
+			for (const entry of entries) {
+				let next = "?";
+				try {
+					const at = nextRunAt(entry.cron, entry.lastRunAt ?? entry.createdAt);
+					next = at ? formatTime(at) : "无";
+				} catch {
+					next = "cron 非法";
+				}
+				lines.push(
+					`- \`${entry.id}\` ${entry.enabled ? "🟢" : "⚪"} \`${entry.cron}\` 下次 ${next}${entry.lastStatus ? ` · 上次 ${entry.lastStatus}` : ""}`,
+				);
+				lines.push(`  ${truncate(entry.prompt, 40)}`);
+			}
+			lines.push("", "用法：/schedule add <cron> <任务> · rm/on/off/run <id>");
+			await this.sendMarkdown(msg, lines.join("\n"));
+			return;
+		}
+		if (sub === "add") {
+			if (!rest) {
+				await this.replyText(msg, "用法：/schedule add <分 时 日 月 周> <任务描述>，或 /schedule add \"0 9 * * *\" <任务描述>");
+				return;
+			}
+			let cron = "";
+			let prompt = "";
+			const quote = rest[0];
+			if (quote === '"' || quote === "'" || quote === "`") {
+				const end = rest.indexOf(quote, 1);
+				if (end === -1) {
+					await this.replyText(msg, "❌ cron 的引号没有闭合");
+					return;
+				}
+				cron = rest.slice(1, end).trim();
+				prompt = rest.slice(end + 1).trim();
+			} else {
+				const parts = rest.split(/\s+/);
+				if (parts.length < 6) {
+					await this.replyText(msg, "用法：/schedule add <分 时 日 月 周> <任务描述>");
+					return;
+				}
+				cron = parts.slice(0, 5).join(" ");
+				prompt = parts.slice(5).join(" ");
+			}
+			if (!prompt) {
+				await this.replyText(msg, "❌ 缺少任务描述");
+				return;
+			}
+			try {
+				parseCron(cron);
+			} catch (error) {
+				await this.replyText(msg, `❌ cron 非法：${errText(error)}`);
+				return;
+			}
+			const anchor = anchorOf(msg);
+			const entry = this.schedules.add({
+				cron,
+				prompt,
+				chatId: msg.chatId,
+				anchor: anchor?.replyInThread ? { replyTo: anchor.replyTo, replyInThread: true } : undefined,
+			});
+			const next = nextRunAt(entry.cron, entry.createdAt);
+			await this.replyText(
+				msg,
+				`✅ 已添加定时任务 \`${entry.id}\`：\`${entry.cron}\`${next ? `，下次 ${formatTime(next)}` : ""}`,
+			);
+			return;
+		}
+		if (sub === "rm" || sub === "delete" || sub === "on" || sub === "off" || sub === "run") {
+			const id = rest.split(/\s+/)[0] ?? "";
+			if (!id) {
+				await this.replyText(msg, `用法：/schedule ${sub} <id>`);
+				return;
+			}
+			if (sub === "rm" || sub === "delete") {
+				await this.replyText(msg, this.schedules.remove(id) ? `🗑️ 已删除定时任务 ${id}` : `❌ 没有定时任务 ${id}`);
+				return;
+			}
+			if (sub === "on" || sub === "off") {
+				const enabled = sub === "on";
+				await this.replyText(
+					msg,
+					this.schedules.setEnabled(id, enabled)
+						? `✅ 定时任务 ${id} 已${enabled ? "启用" : "停用"}`
+						: `❌ 没有定时任务 ${id}`,
+				);
+				return;
+			}
+			const entry = this.schedules.get(id);
+			if (!entry) {
+				await this.replyText(msg, `❌ 没有定时任务 ${id}`);
+				return;
+			}
+			this.enqueueSchedule(entry);
+			await this.replyText(msg, `▶️ 已触发定时任务 ${id}`);
+			return;
+		}
+		await this.replyText(msg, "用法：/schedule list | add <cron> <任务> | rm/on/off/run <id>");
+	}
+
+	private enqueueSchedule(entry: ScheduleEntry): void {
+		const synthetic = {
+			messageId: entry.anchor?.replyTo ?? `schedule-${entry.id}-${Date.now()}`,
+			chatId: entry.chatId,
+			chatType: "p2p",
+			senderId: "",
+			content: entry.prompt,
+			resources: [],
+			threadId: entry.anchor?.replyInThread ? entry.anchor.replyTo : undefined,
+			mentionAll: false,
+			mentionedBot: false,
+		} as unknown as NormalizedMessage;
+		log.info(`[schedule] 触发任务 ${entry.id} chat=${entry.chatId}: ${truncate(entry.prompt, 60)}`);
+		this.enqueue(synthetic, entry.prompt, `⏳ 定时任务 ${entry.id} 开始执行…`);
 	}
 
 	private async sendStatus(msg: NormalizedMessage): Promise<void> {
@@ -614,10 +1063,13 @@ export class Bridge {
 		const lines = [
 			"**Agent 状态**",
 			`- 模型：${model}`,
+			`- 思考强度：${state?.thinkingLevel ?? "?"}`,
+			`- 工作目录：${this.currentCwd()}`,
 			`- 正在跑：${this.pi.isBusy ? "是" : "否"}`,
 			`- 排队任务：${this.queueDepth}`,
 			`- 消息数：${state?.messageCount ?? "?"}`,
 			`- 会话文件：${state?.sessionFile ?? "?"}`,
+			`- 定时任务：${this.schedules.list().length} 条`,
 		];
 		await this.sendMarkdown(msg, lines.join("\n"));
 	}
@@ -872,14 +1324,35 @@ export class Bridge {
 		try {
 			await this.channel.send(chatId, { text }, opts);
 		} catch (error) {
+			if (opts) {
+				log.warn(`[feishu] 带锚点发送文本失败，降级为直接发送: ${errText(error)}`);
+				try {
+					await this.channel.send(chatId, { text });
+					return;
+				} catch (fallbackError) {
+					log.warn(`[feishu] 发送文本失败: ${errText(fallbackError)}`);
+					return;
+				}
+			}
 			log.warn(`[feishu] 发送文本失败: ${errText(error)}`);
 		}
 	}
 
 	private async sendMarkdown(msg: NormalizedMessage, markdown: string): Promise<void> {
+		const anchor = anchorOf(msg);
 		try {
-			await this.channel.send(msg.chatId, { markdown }, anchorOf(msg));
+			await this.channel.send(msg.chatId, { markdown }, anchor);
 		} catch (error) {
+			if (anchor) {
+				log.warn(`[feishu] 带锚点发送结果失败，降级为直接发送: ${errText(error)}`);
+				try {
+					await this.channel.send(msg.chatId, { markdown });
+					return;
+				} catch (fallbackError) {
+					log.warn(`[feishu] 发送结果失败: ${errText(fallbackError)}`);
+					return;
+				}
+			}
 			log.warn(`[feishu] 发送结果失败: ${errText(error)}`);
 		}
 	}
@@ -928,6 +1401,12 @@ class IdRing {
  * 回复锚点：用户在哪说，bot 就在哪回。
  * 话题里的消息回进同一个话题（否则卡片跑到主会话）；主会话的消息平铺回去（否则卡片藏进话题里看不见）。
  */
+function formatTime(ms: number): string {
+	const d = new Date(ms);
+	const pad = (n: number) => String(n).padStart(2, "0");
+	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 type ReplyAnchor = { replyTo: string; replyInThread: true } | undefined;
 
 function anchorOf(

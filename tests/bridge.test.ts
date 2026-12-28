@@ -192,8 +192,45 @@ class FakePi implements PiLike {
 	}
 
 	async getState() {
-		return { model: { provider: "homelab", id: "test-model" }, messageCount: 7, sessionFile: "/tmp/s.jsonl" };
+		return {
+			model: { provider: "homelab", id: "test-model" },
+			thinkingLevel: "medium",
+			messageCount: 7,
+			sessionFile: "/tmp/s.jsonl",
+		};
 	}
+
+	async switchSession(sessionPath: string) {
+		this.switchedTo = sessionPath;
+	}
+
+	async setModel(provider: string, modelId: string) {
+		this.modelCalls.push(`${provider}/${modelId}`);
+	}
+
+	async getAvailableModels() {
+		return [
+			{ provider: "homelab", id: "test-model" },
+			{ provider: "homelab", id: "other-model" },
+		];
+	}
+
+	async setThinkingLevel(level: string) {
+		this.thinkingCalls.push(level);
+	}
+
+	async getAvailableThinkingLevels() {
+		return ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+	}
+
+	async restart() {
+		this.restarts += 1;
+	}
+
+	switchedTo?: string;
+	modelCalls: string[] = [];
+	thinkingCalls: string[] = [];
+	restarts = 0;
 
 	respondUi(id: string, payload: Record<string, unknown>) {
 		this.responses.push({ id, ...payload });
@@ -208,7 +245,7 @@ function message(content: string, senderId = OWNER) {
 	return { chatId: "oc_chat", messageId: "om_1", senderId, content } as any;
 }
 
-async function mount(options: { nextRun?: FakePi["nextRun"]; media?: boolean } = {}) {
+async function mount(options: { nextRun?: FakePi["nextRun"]; media?: boolean; cfgPatch?: (cfg: Config) => void } = {}) {
 	const channel = new FakeChannel();
 	const pi = new FakePi();
 	if (options.nextRun) pi.nextRun = options.nextRun;
@@ -217,6 +254,7 @@ async function mount(options: { nextRun?: FakePi["nextRun"]; media?: boolean } =
 		...OWNER_CFG,
 		feishu: { ...OWNER_CFG.feishu, media: options.media ?? true, inboxDir },
 	} as unknown as Config;
+	options.cfgPatch?.(cfg);
 	const bridge = new Bridge(cfg, pi, channel);
 	await bridge.start();
 	return { channel, pi, bridge, inboxDir, cfg };
@@ -821,4 +859,142 @@ test("FEISHU_MEDIA=off：不下载附件，也不解析 MEDIA: 标记", async ()
 	await tick(80);
 	assert.equal(channel.images().length, 0);
 	assert.match(channel.markdowns().join("\n"), /MEDIA:/, "关掉后原样当文本");
+});
+
+test("/model：列表、按短名切换、reset 回默认", async () => {
+	const { channel, pi } = await mount({
+		cfgPatch: (cfg) => {
+			(cfg.pi as any).model = "homelab/test-model";
+		},
+	});
+	channel.emit("message", message("/model"));
+	await tick();
+	assert.match(channel.markdowns().join("\n"), /homelab\/other-model/);
+
+	channel.emit("message", message("/model other-model"));
+	await tick();
+	assert.deepEqual(pi.modelCalls, ["homelab/other-model"]);
+	assert.ok(channel.texts().some((t) => /模型已切换为 homelab\/other-model/.test(t)));
+
+	channel.emit("message", message("/model reset"));
+	await tick();
+	assert.deepEqual(pi.modelCalls, ["homelab/other-model", "homelab/test-model"]);
+	assert.ok(channel.texts().some((t) => /已恢复默认模型/.test(t)));
+});
+
+test("/thinking：合法值切换，非法值报错", async () => {
+	const { channel, pi } = await mount();
+	channel.emit("message", message("/thinking high"));
+	await tick();
+	assert.deepEqual(pi.thinkingCalls, ["high"]);
+	assert.ok(channel.texts().some((t) => /思考强度已切换为 high/.test(t)));
+
+	channel.emit("message", message("/thinking ultra"));
+	await tick();
+	assert.deepEqual(pi.thinkingCalls, ["high"]);
+	assert.ok(channel.texts().some((t) => /可选：/.test(t)));
+});
+
+test("/sessions 与 /resume：按序号恢复历史会话，忙时拒绝", async () => {
+	const sessionDir = fs.mkdtempSync(path.join(os.tmpdir(), "feishu-sessions-"));
+	const file = path.join(sessionDir, "one.jsonl");
+	fs.writeFileSync(
+		file,
+		[
+			JSON.stringify({ type: "session", version: 3, id: "sess-1", timestamp: "2026-01-01T00:00:00.000Z", cwd: "/tmp" }),
+			JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", message: { role: "user", content: [{ type: "text", text: "历史任务" }] } }),
+		].join("\n"),
+		"utf8",
+	);
+	const { channel, pi } = await mount({
+		cfgPatch: (cfg) => {
+			(cfg.pi as any).sessionDir = sessionDir;
+		},
+	});
+	channel.emit("message", message("/sessions"));
+	await tick();
+	assert.match(channel.markdowns().join("\n"), /历史任务/);
+
+	channel.emit("message", message("/resume 1"));
+	await tick();
+	assert.equal(pi.switchedTo, file);
+	assert.ok(channel.texts().some((t) => /已恢复会话/.test(t)));
+
+	pi.isBusy = true;
+	channel.emit("message", message("/resume 1"));
+	await tick();
+	assert.ok(channel.texts().some((t) => /先 \/stop/.test(t)));
+});
+
+test("/schedule：add/list/off/on/rm 与 run 入队", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "feishu-sched-bridge-"));
+	const scheduleFile = path.join(dir, "schedules.json");
+	const { channel, pi } = await mount({
+		cfgPatch: (cfg) => {
+			(cfg as any).schedule = { file: scheduleFile, tickMs: 0 };
+		},
+	});
+	channel.emit("message", message("/schedule add 0 9 * * * 汇报磁盘"));
+	await tick();
+	const addText = channel.texts().join("\n");
+	const id = addText.match(/已添加定时任务 `([a-z0-9]{4})`/)?.[1];
+	assert.ok(id, `应回任务 id，实际：${addText}`);
+
+	channel.emit("message", message("/schedule list"));
+	await tick();
+	assert.match(channel.markdowns().join("\n"), /汇报磁盘/);
+
+	channel.emit("message", message(`/schedule off ${id}`));
+	await tick();
+	assert.ok(channel.texts().some((t) => /已停用/.test(t)));
+
+	channel.emit("message", message(`/schedule run ${id}`));
+	await tick(60);
+	assert.ok(pi.runs.some((r) => r === "汇报磁盘"));
+	assert.ok(channel.texts().some((t) => /定时任务 .* 开始执行/.test(t)));
+
+	channel.emit("message", message(`/schedule delete ${id}`));
+	await tick();
+	assert.ok(channel.texts().some((t) => /已删除定时任务/.test(t)));
+});
+
+test("语音消息默认未配置处理程序：直接回复不支持，不下载也不入队", async () => {
+	const { channel, pi } = await mount();
+	channel.emit(
+		"message",
+		mediaMessage({ messageId: "om_audio", content: "<audio key=\"a1\"/>" , resources: [{ type: "audio", fileKey: "a1" }] }),
+	);
+	await tick(60);
+	assert.equal(pi.runs.length, 0);
+	assert.equal(channel.resourceCalls.length, 0);
+	assert.ok(channel.texts().some((t) => /未启用语音功能/.test(t)));
+
+	channel.emit(
+		"message",
+		mediaMessage({ messageId: "om_audio2", content: "帮我看看\n<audio key=\"a2\"/>", resources: [{ type: "audio", fileKey: "a2" }] }),
+	);
+	await tick(80);
+	assert.equal(pi.runs.length, 0);
+	assert.equal(channel.resourceCalls.length, 0);
+});
+
+test("配置语音处理程序后：下载走 file 类型并转写进 prompt", async () => {
+	const { channel, pi } = await mount({
+		cfgPatch: (cfg) => {
+			(cfg as any).asr = {
+				cmd: "printf '你好世界'",
+				model: "whisper-1",
+				timeoutSec: 10,
+				ffmpegBin: "ffmpeg",
+			};
+		},
+	});
+	channel.emit(
+		"message",
+		mediaMessage({ messageId: "om_audio3", content: "<audio key=\"a3\"/>", resources: [{ type: "audio", fileKey: "a3" }] }),
+	);
+	await tick(120);
+	assert.equal(channel.resourceCalls[0]?.type, "file");
+	assert.equal(pi.runs.length, 1);
+	assert.match(pi.runs[0]!, /语音转写：你好世界/);
 });

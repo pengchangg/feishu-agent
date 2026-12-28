@@ -13,11 +13,15 @@ flowchart LR
   subgraph host["本机 —— 以 pengchang 身份运行，systemd --user"]
     subgraph proc["feishu-agent 进程（Node，单进程单事件循环）"]
       idx["index.ts<br/>启停编排 · 信号处理"]
-      br["bridge.ts<br/>路由 · 串行队列 · 进度 · 卡片交互"]
+      br["bridge.ts<br/>路由 · 串行队列 · 进度 · 卡片交互 · 命令"]
       pl["poll.ts<br/>补漏轮询 · 会话注册表"]
       pr["pi.ts<br/>pi RPC 子进程管理"]
       cd["cards.ts<br/>卡片构造 · 文本切分"]
       cf["config.ts<br/>.env → 配置"]
+      rt["runtime.ts<br/>运行期 model/thinking/cwd"]
+      ss["sessions.ts<br/>历史会话扫描/恢复"]
+      asr["asr.ts<br/>语音转写（CMD/HTTP）"]
+      sch["cron.ts + schedule.ts<br/>定时任务存储/调度"]
     end
 
     subgraph child["pi 子进程（--mode rpc，cwd=AGENT_CWD）"]
@@ -27,7 +31,7 @@ flowchart LR
 
     fs["文件系统<br/>~/Development/hmelab …"]
     gw["模型网关<br/>homelab/deepseek-flash …"]
-    st["~/.local/state/feishu-agent/<br/>sessions/ · chats.json"]
+    st["~/.local/state/feishu-agent/<br/>sessions/ · chats.json · runtime.json · schedules.json · inbox/"]
   end
 
   user(["owner（白名单 open_id）"])
@@ -66,9 +70,16 @@ flowchart TD
   br --> pr
   br --> lg
   br --> md["media.ts"]
+  br --> rt["runtime.ts"]
+  br --> ss["sessions.ts"]
+  br --> asr["asr.ts"]
+  br --> cron["cron.ts"]
+  br --> sch["schedule.ts"]
+  sch --> cron
   pl --> lg
   pr --> cf
   pr --> lg
+  pr --> rt
 
   br -. "LarkLike 接口（可注入假 channel）" .-> sdk["@larksuiteoapi/node-sdk"]
   pr -. "PiLike 接口（可注入假 pi）" .-> pin["pi 可执行文件"]
@@ -147,7 +158,11 @@ sequenceDiagram
 
 要点：
 
-- **串行**：`Bridge.jobChain` 是一条 promise 链，同一时刻只有一个 `pi.run()`；后来的消息先回「⏳ 已排队（前面还有 N 个任务）」。SDK 自带的 `chatQueue` 被刻意关掉——它会把卡片点击也一起堵住。
+- **串行**：`Bridge.jobChain` 是一条 promise 链，同一时刻只有一个 `pi.run()`；后来的消息先回「⏳ 已排队（前面还有 N 个任务）」。SDK 自带的 `chatQueue` 被刻意关掉——它会把卡片点击也一起堵住。定时任务到点也走同一条队列。
+- **会话续聊**：启动时若 `AGENT_RESUME=on`，从 `AGENT_SESSION_DIR` 找当前工作目录最近的会话，把 `--session <path>` 传给 `pi`；崩溃自动重启同理。`/sessions` 列出会话，`/resume <序号|id 前缀|路径>` 通过 RPC `switch_session` 切换；`/reset` 用 `new_session` 开新会话。
+- **运行期覆盖**：`/model`、`/thinking`、`/cwd` 成功后写入 `runtime.json`；重启时 `PiRpc` 用覆盖值重建子进程参数。`/cwd` 只接受 `GUARD_ALLOW_ROOTS` 内目录，并强制新会话；重启失败会回滚状态。
+- **语音**：入站 `resources` 中 `type=audio` 的资源下载时参数用 `type=file`（飞书资源接口只认 image/file），然后交给 `asr.ts`：先本地命令（非 wav 先 ffmpeg 转 16k 单声道 wav），失败回退 OpenAI 兼容 HTTP；转写文本写进 prompt。语音是可选功能：未配置任何处理程序时，收到语音消息直接回复「未启用语音功能」并结束，不下载也不入队。
+- **定时任务**：`ScheduleStore` 把任务原子写入 `schedules.json`；`ScheduleRunner` 每 `FEISHU_SCHEDULE_TICK_MS` 扫一次，基于 `lastRunAt ?? createdAt` 计算下一次触发，超过 `FEISHU_SCHEDULE_GRACE_MS` 记 `missed` 跳过；到点把任务描述合成一条消息走 `enqueue`，结果回到添加任务时的会话/话题。
 - **落位**：「在哪说就在哪回」。`anchorOf(msg)` 只看 `threadId`/`rootId`：话题里发的就 `replyInThread: true`，主会话发的就平铺（引用回复 `parentId` 不算话题）。整轮的进度、卡片、结果都跟着同一个锚点。
 - **@ 判定**：SDK 的 `requireMention` 已关掉（否则话题里的回复在 SDK 层就被丢），由 `Bridge.mentionOk()` 接管：私聊一律处理；群主会话必须 @；话题里的消息免 @（`FEISHU_GROUP_MENTION=always` 可关掉这条放宽）。`poll.ts` 的 `groupMessageAllowed()` 用同一套规则。
 - **引用**：飞书的回复消息只给 `parent_id`，正文不在事件里。`QuoteFetcher` 用 `im.v1.message.get` 把被引用那条拉下来，拼成 `[引用 · 你/机器人/其他成员]` + 正文塞到 prompt 前面；拉不到（缺权限）只 warn 一次，本条按无引用处理。命令与确认文字不吃这个前缀。被引用的是图片/文件时，`quote.ts:resourceOf()` 取出 `file_key`，由 `Bridge.saveResource()` 下载到 inbox，引用块里写成 `[图片] /path`。

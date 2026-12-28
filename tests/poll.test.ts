@@ -94,6 +94,16 @@ class FakePi implements PiLike {
 	async getState() {
 		return {};
 	}
+	async switchSession() {}
+	async setModel() {}
+	async getAvailableModels() {
+		return [];
+	}
+	async setThinkingLevel() {}
+	async getAvailableThinkingLevels() {
+		return [];
+	}
+	async restart() {}
 	respondUi() {}
 }
 
